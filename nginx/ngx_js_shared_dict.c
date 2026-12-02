@@ -7,6 +7,8 @@
 
 #include <ngx_config.h>
 #include <ngx_core.h>
+#include <math.h>
+#include <njs_dtoa.h>
 #include "ngx_js.h"
 #include "ngx_js_shared_dict.h"
 
@@ -72,6 +74,13 @@ typedef struct {
 } ngx_js_dict_entry_t;
 
 
+static ngx_inline ngx_uint_t
+ngx_js_dict_expired(ngx_msec_t expire, ngx_msec_t now)
+{
+    return (ngx_msec_int_t) (now - expire) >= 0;
+}
+
+
 static njs_int_t njs_js_ext_shared_dict_capacity(njs_vm_t *vm,
     njs_object_prop_t *prop, uint32_t unused, njs_value_t *value,
     njs_value_t *setval, njs_value_t *retval);
@@ -108,6 +117,7 @@ static njs_int_t njs_js_ext_shared_dict_type(njs_vm_t *vm,
     njs_value_t *setval, njs_value_t *retval);
 static ngx_js_dict_node_t *ngx_js_dict_lookup(ngx_js_dict_t *dict,
     ngx_str_t *key);
+static ngx_int_t ngx_js_dict_timeout(double value, ngx_msec_t *timeout);
 
 #define NGX_JS_DICT_FLAG_MUST_EXIST       1
 #define NGX_JS_DICT_FLAG_MUST_NOT_EXIST   2
@@ -793,7 +803,7 @@ njs_js_ext_shared_dict_has(njs_vm_t *vm, njs_value_t *args, njs_uint_t nargs,
         tp = ngx_timeofday();
         now = tp->sec * 1000 + tp->msec;
 
-        if (now >= node->expire.key) {
+        if (ngx_js_dict_expired(node->expire.key, now)) {
             node = NULL;
         }
     }
@@ -864,7 +874,7 @@ njs_js_ext_shared_dict_keys(njs_vm_t *vm, njs_value_t *args, njs_uint_t nargs,
     {
         node = (ngx_js_dict_node_t *) rn;
 
-        if (dict->timeout && now >= node->expire.key) {
+        if (dict->timeout && ngx_js_dict_expired(node->expire.key, now)) {
             continue;
         }
 
@@ -957,10 +967,8 @@ njs_js_ext_shared_dict_incr(njs_vm_t *vm, njs_value_t *args, njs_uint_t nargs,
             return NJS_ERROR;
         }
 
-        timeout = (ngx_msec_t) njs_value_number(timeo);
-
-        if (timeout < 1) {
-            njs_vm_type_error(vm, "timeout must be greater than or equal to 1");
+        if (ngx_js_dict_timeout(njs_value_number(timeo), &timeout) != NGX_OK) {
+            njs_vm_type_error(vm, "timeout is out of range");
             return NJS_ERROR;
         }
 
@@ -1039,7 +1047,7 @@ njs_js_ext_shared_dict_items(njs_vm_t *vm, njs_value_t *args, njs_uint_t nargs,
     {
         node = (ngx_js_dict_node_t *) rn;
 
-        if (dict->timeout && now >= node->expire.key) {
+        if (dict->timeout && ngx_js_dict_expired(node->expire.key, now)) {
             continue;
         }
 
@@ -1190,10 +1198,8 @@ njs_js_ext_shared_dict_set(njs_vm_t *vm, njs_value_t *args, njs_uint_t nargs,
             return NJS_ERROR;
         }
 
-        timeout = (ngx_msec_t) njs_value_number(timeo);
-
-        if (timeout < 1) {
-            njs_vm_type_error(vm, "timeout must be greater than or equal to 1");
+        if (ngx_js_dict_timeout(njs_value_number(timeo), &timeout) != NGX_OK) {
+            njs_vm_type_error(vm, "timeout is out of range");
             return NJS_ERROR;
         }
 
@@ -1265,7 +1271,7 @@ njs_js_ext_shared_dict_size(njs_vm_t *vm, njs_value_t *args, njs_uint_t nargs,
     {
         node = (ngx_js_dict_node_t *) rn;
 
-        if (dict->timeout && now >= node->expire.key) {
+        if (dict->timeout && ngx_js_dict_expired(node->expire.key, now)) {
             continue;
         }
 
@@ -1316,7 +1322,7 @@ njs_js_ext_shared_dict_ttl(njs_vm_t *vm, njs_value_t *args, njs_uint_t nargs,
         tp = ngx_timeofday();
         now = tp->sec * 1000 + tp->msec;
 
-        if (now < node->expire.key) {
+        if (!ngx_js_dict_expired(node->expire.key, now)) {
             njs_value_number_set(retval,
                                  (double) (node->expire.key - now));
             ngx_rwlock_unlock(&dict->sh->rwlock);
@@ -1462,7 +1468,9 @@ ngx_js_dict_lookup_write(ngx_js_dict_t *dict, ngx_str_t *key, ngx_msec_t now)
 
     node = ngx_js_dict_lookup(dict, key);
 
-    if (node != NULL && dict->timeout && now >= node->expire.key) {
+    if (node != NULL && dict->timeout
+        && ngx_js_dict_expired(node->expire.key, now))
+    {
         ngx_js_dict_expire_unlink(dict, node);
         ngx_rbtree_delete(&dict->sh->rbtree, &node->sn.node);
         ngx_js_dict_node_free(dict, node);
@@ -1470,6 +1478,33 @@ ngx_js_dict_lookup_write(ngx_js_dict_t *dict, ngx_str_t *key, ngx_msec_t now)
     }
 
     return node;
+}
+
+
+static ngx_int_t
+ngx_js_dict_timeout(double value, ngx_msec_t *timeout)
+{
+    double  max;
+
+    if (!isfinite(value)) {
+        return NGX_ERROR;
+    }
+
+#if (NGX_PTR_SIZE == 4)
+    /* expiration times are compared as signed timer differences */
+    max = (double) NGX_MAX_INT_T_VALUE + 1;
+#else
+    max = NJS_INT64_DBL_MAX;
+#endif
+
+    value = trunc(value);
+    if (value < 1 || value >= max) {
+        return NGX_ERROR;
+    }
+
+    *timeout = (ngx_msec_t) value;
+
+    return NGX_OK;
 }
 
 
@@ -1797,7 +1832,7 @@ ngx_js_dict_get(njs_vm_t *vm, ngx_js_dict_t *dict, ngx_str_t *key,
         tp = ngx_timeofday();
         now = tp->sec * 1000 + tp->msec;
 
-        if (now >= node->expire.key) {
+        if (ngx_js_dict_expired(node->expire.key, now)) {
             goto not_found;
         }
     }
@@ -1857,7 +1892,7 @@ ngx_js_dict_expire(ngx_js_dict_t *dict, ngx_msec_t now)
          rn != NULL;
          rn = next)
     {
-        if (rn->key > now) {
+        if (!ngx_js_dict_expired(rn->key, now)) {
             return;
         }
 
@@ -2005,14 +2040,16 @@ ngx_js_render_string(njs_chb_t *chain, ngx_str_t *str)
 static ngx_int_t
 ngx_js_dict_render_json(ngx_js_dict_t *dict, njs_chb_t *chain)
 {
+    int                  flags;
     u_char              *p, *dst;
     size_t               len;
-    ngx_uint_t           first;
+    ngx_uint_t           first, quote;
     ngx_msec_t           now;
     ngx_time_t          *tp;
     ngx_rbtree_t        *rbtree;
     ngx_rbtree_node_t   *rn, *next;
     ngx_js_dict_node_t  *node;
+    JSDTOATempMem        tmp_mem;
 
     tp = ngx_timeofday();
     now = tp->sec * 1000 + tp->msec;
@@ -2027,6 +2064,7 @@ ngx_js_dict_render_json(ngx_js_dict_t *dict, njs_chb_t *chain)
     }
 
     first = 1;
+    flags = JS_DTOA_FORMAT_FREE | JS_DTOA_MINUS_ZERO;
 
     for (rn = ngx_rbtree_min(rbtree->root, rbtree->sentinel);
          rn != NULL;
@@ -2036,7 +2074,7 @@ ngx_js_dict_render_json(ngx_js_dict_t *dict, njs_chb_t *chain)
 
         next = ngx_rbtree_next(rbtree, rn);
 
-        if (dict->timeout && now >= node->expire.key) {
+        if (dict->timeout && ngx_js_dict_expired(node->expire.key, now)) {
             continue;
         }
 
@@ -2060,15 +2098,26 @@ ngx_js_dict_render_json(ngx_js_dict_t *dict, njs_chb_t *chain)
             }
 
         } else {
-            len = sizeof("\"value\":.") + 18 + 6;
+            njs_chb_append_literal(chain, "\"value\":");
+
+            quote = !isfinite(node->value.number);
+            if (quote) {
+                njs_chb_append_literal(chain, "\"");
+            }
+
+            len = njs_dtoa_max_len(node->value.number, 10, 0, flags);
             dst = njs_chb_reserve(chain, len);
             if (dst == NULL) {
                 return NGX_ERROR;
             }
 
-            p = njs_sprintf(dst, dst + len, "\"value\":%.6f",
-                            node->value.number);
-            njs_chb_written(chain, p - dst);
+            len = njs_dtoa2((char *) dst, node->value.number, 10, 0, flags,
+                            &tmp_mem);
+            njs_chb_written(chain, len);
+
+            if (quote) {
+                njs_chb_append_literal(chain, "\"");
+            }
         }
 
         if (dict->timeout) {
@@ -2410,19 +2459,36 @@ ngx_js_dict_parse_entry(ngx_js_dict_t *dict, ngx_pool_t *pool,
             }
 
             if (key.len == 5 && ngx_strncmp(key.data, "value", 5) == 0) {
-                if (dict->type != NGX_JS_DICT_TYPE_STRING) {
-                    *err = "expected string value";
+                if (dict->type == NGX_JS_DICT_TYPE_STRING) {
+                    entry->value.str = str;
+
+                } else if (str.len == 3
+                           && ngx_strncmp(str.data, "NaN", 3) == 0)
+                {
+                    entry->value.number = NAN;
+
+                } else if (str.len == 8
+                           && ngx_strncmp(str.data, "Infinity", 8) == 0)
+                {
+                    entry->value.number = INFINITY;
+
+                } else if (str.len == 9
+                           && ngx_strncmp(str.data, "-Infinity", 9) == 0)
+                {
+                    entry->value.number = -INFINITY;
+
+                } else {
+                    *err = "expected number value";
                     goto error;
                 }
 
-                entry->value.str = str;
                 see_value = 1;
             }
 
         } else {
             pp = p;
             number = strtod((char *) p, (char **) &p);
-            if (pp == p) {
+            if (pp == p || !isfinite(number)) {
                 *err = "invalid number value";
                 goto error;
             }
@@ -2863,7 +2929,7 @@ ngx_js_dict_load(ngx_js_dict_t *dict)
         if (dict->timeout) {
             expire = entries[i].expire;
 
-            if (expire && now >= expire) {
+            if (expire && ngx_js_dict_expired(expire, now)) {
                 dict->write_id = dict->sh->write_id;
                 continue;
             }
@@ -3547,7 +3613,7 @@ ngx_qjs_ext_shared_dict_has(JSContext *cx, JSValueConst this_val,
         tp = ngx_timeofday();
         now = tp->sec * 1000 + tp->msec;
 
-        if (now >= node->expire.key) {
+        if (ngx_js_dict_expired(node->expire.key, now)) {
             node = NULL;
         }
     }
@@ -3565,9 +3631,9 @@ ngx_qjs_ext_shared_dict_incr(JSContext *cx, JSValueConst this_val,
     int argc, JSValueConst *argv)
 {
     JSValue          ret;
-    double           delta, init;
-    uint32_t         timeout;
+    double           delta, init, number;
     ngx_str_t        key;
+    ngx_msec_t       timeout;
     ngx_js_dict_t   *dict;
     ngx_shm_zone_t  *shm_zone;
 
@@ -3582,6 +3648,10 @@ ngx_qjs_ext_shared_dict_incr(JSContext *cx, JSValueConst this_val,
         return JS_ThrowTypeError(cx, "shared dict is not a number dict");
     }
 
+    if (!JS_IsNumber(argv[1])) {
+        return JS_ThrowTypeError(cx, "delta is not a number");
+    }
+
     if (JS_ToFloat64(cx, &delta, argv[1]) < 0) {
         return JS_EXCEPTION;
     }
@@ -3589,13 +3659,19 @@ ngx_qjs_ext_shared_dict_incr(JSContext *cx, JSValueConst this_val,
     if (JS_IsUndefined(argv[2])) {
         init = 0;
 
-    } else if (JS_ToFloat64(cx, &init, argv[2]) < 0) {
-        return JS_EXCEPTION;
+    } else {
+        if (!JS_IsNumber(argv[2])) {
+            return JS_ThrowTypeError(cx, "init value is not a number");
+        }
+
+        if (JS_ToFloat64(cx, &init, argv[2]) < 0) {
+            return JS_EXCEPTION;
+        }
     }
 
-    if (argc > 3) {
-        if (JS_ToUint32(cx, &timeout, argv[3]) < 0) {
-            return JS_EXCEPTION;
+    if (argc > 3 && !JS_IsUndefined(argv[3])) {
+        if (!JS_IsNumber(argv[3])) {
+            return JS_ThrowTypeError(cx, "timeout is not a number");
         }
 
         if (!dict->timeout) {
@@ -3603,9 +3679,12 @@ ngx_qjs_ext_shared_dict_incr(JSContext *cx, JSValueConst this_val,
                                   "shared dict must be declared with timeout");
         }
 
-        if (timeout < 1) {
-            return JS_ThrowRangeError(cx,
-                                 "timeout must be greater than or equal to 1");
+        if (JS_ToFloat64(cx, &number, argv[3]) < 0) {
+            return JS_EXCEPTION;
+        }
+
+        if (ngx_js_dict_timeout(number, &timeout) != NGX_OK) {
+            return JS_ThrowTypeError(cx, "timeout is out of range");
         }
 
     } else {
@@ -3684,7 +3763,7 @@ ngx_qjs_ext_shared_dict_items(JSContext *cx, JSValueConst this_val,
     {
         node = (ngx_js_dict_node_t *) rn;
 
-        if (dict->timeout && now >= node->expire.key) {
+        if (dict->timeout && ngx_js_dict_expired(node->expire.key, now)) {
             continue;
         }
 
@@ -3796,7 +3875,7 @@ ngx_qjs_ext_shared_dict_keys(JSContext *cx, JSValueConst this_val, int argc,
     {
         node = (ngx_js_dict_node_t *) rn;
 
-        if (dict->timeout && now >= node->expire.key) {
+        if (dict->timeout && ngx_js_dict_expired(node->expire.key, now)) {
             continue;
         }
 
@@ -3873,8 +3952,9 @@ ngx_qjs_ext_shared_dict_set(JSContext *cx, JSValueConst this_val,
     int argc, JSValueConst *argv, int flags)
 {
     JSValue          ret;
-    uint32_t         timeout;
+    double           number;
     ngx_str_t        key;
+    ngx_msec_t       timeout;
     ngx_js_dict_t   *dict;
     ngx_shm_zone_t  *shm_zone;
 
@@ -3906,13 +3986,12 @@ ngx_qjs_ext_shared_dict_set(JSContext *cx, JSValueConst this_val,
                                 "shared dict must be declared with timeout");
         }
 
-        if (JS_ToUint32(cx, &timeout, argv[2]) < 0) {
+        if (JS_ToFloat64(cx, &number, argv[2]) < 0) {
             return JS_EXCEPTION;
         }
 
-        if (timeout < 1) {
-            return JS_ThrowTypeError(cx,
-                                "timeout must be greater than or equal to 1");
+        if (ngx_js_dict_timeout(number, &timeout) != NGX_OK) {
+            return JS_ThrowTypeError(cx, "timeout is out of range");
         }
 
     } else {
@@ -3989,7 +4068,7 @@ ngx_qjs_ext_shared_dict_size(JSContext *cx, JSValueConst this_val,
     {
         node = (ngx_js_dict_node_t *) rn;
 
-        if (dict->timeout && now >= node->expire.key) {
+        if (dict->timeout && ngx_js_dict_expired(node->expire.key, now)) {
             continue;
         }
 
@@ -4038,7 +4117,7 @@ ngx_qjs_ext_shared_dict_ttl(JSContext *cx, JSValueConst this_val,
         tp = ngx_timeofday();
         now = tp->sec * 1000 + tp->msec;
 
-        if (now < node->expire.key) {
+        if (!ngx_js_dict_expired(node->expire.key, now)) {
             ngx_rwlock_unlock(&dict->sh->rwlock);
             JS_FreeCString(cx, (char *) key.data);
             return JS_NewFloat64(cx, (double) (node->expire.key - now));
@@ -4210,7 +4289,7 @@ ngx_qjs_dict_get(JSContext *cx, ngx_js_dict_t *dict, ngx_str_t *key)
         tp = ngx_timeofday();
         now = tp->sec * 1000 + tp->msec;
 
-        if (now >= node->expire.key) {
+        if (ngx_js_dict_expired(node->expire.key, now)) {
             goto not_found;
         }
     }

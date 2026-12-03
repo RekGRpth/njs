@@ -140,8 +140,8 @@ typedef struct {
 } njs_bytes_struct_t;
 
 
-typedef njs_int_t (*njs_file_tree_walk_cb_t)(const char *, const struct stat *,
-     njs_ftw_type_t);
+typedef njs_int_t (*njs_file_tree_walk_cb_t)(int, const char *,
+     const struct stat *, njs_ftw_type_t);
 
 
 static njs_int_t njs_fs_access(njs_vm_t *vm, njs_value_t *args,
@@ -227,8 +227,8 @@ static njs_int_t njs_fs_rmtree(njs_vm_t *vm, const char *path,
 static const char *njs_fs_path(njs_vm_t *vm, char storage[NJS_MAX_PATH + 1],
     njs_value_t *src, const char *prop_name);
 static int njs_fs_flags(njs_vm_t *vm, njs_value_t *value, int default_flags);
-static mode_t njs_fs_mode(njs_vm_t *vm, njs_value_t *value,
-    mode_t default_mode);
+static njs_int_t njs_fs_mode(njs_vm_t *vm, njs_value_t *value,
+    mode_t default_mode, mode_t *mode);
 
 static njs_int_t njs_fs_dirent_create(njs_vm_t *vm, njs_value_t *name,
     njs_value_t *type, njs_value_t *retval);
@@ -1557,8 +1557,8 @@ njs_fs_open(njs_vm_t *vm, njs_value_t *args, njs_uint_t nargs,
         value = njs_value_arg(&njs_value_undefined);
     }
 
-    md = njs_fs_mode(vm, value, 0666);
-    if (njs_slow_path(md == (mode_t) -1)) {
+    ret = njs_fs_mode(vm, value, 0666, &md);
+    if (njs_slow_path(ret != NJS_OK)) {
         return NJS_ERROR;
     }
 
@@ -1656,13 +1656,13 @@ njs_fs_mkdir(njs_vm_t *vm, njs_value_t *args, njs_uint_t nargs,
     njs_value_undefined_set(njs_value_arg(&mode));
     njs_value_boolean_set(njs_value_arg(&recursive), 0);
 
-    if (njs_value_is_number(options)) {
+    if (njs_value_is_number(options) || njs_value_is_string(options)) {
         njs_value_assign(&mode, options);
 
     } else if (!njs_value_is_undefined(options)) {
         if (!njs_value_is_object(options)) {
             njs_vm_type_error(vm, "Unknown options type"
-                             "(a number or object required)");
+                             "(a number, string or object required)");
             return NJS_ERROR;
         }
 
@@ -1671,8 +1671,8 @@ njs_fs_mkdir(njs_vm_t *vm, njs_value_t *args, njs_uint_t nargs,
         (void) njs_vm_object_prop(vm, options, &string_mode, &mode);
     }
 
-    md = njs_fs_mode(vm, njs_value_arg(&mode), 0777);
-    if (njs_slow_path(md == (mode_t) -1)) {
+    ret = njs_fs_mode(vm, njs_value_arg(&mode), 0777, &md);
+    if (njs_slow_path(ret != NJS_OK)) {
         return NJS_ERROR;
     }
 
@@ -1695,6 +1695,7 @@ njs_fs_read(njs_vm_t *vm, njs_value_t *args, njs_uint_t nargs,
     ssize_t             n;
     njs_int_t           ret;
     njs_str_t           data;
+    njs_bool_t          has_length;
     njs_uint_t          fd_offset;
     njs_value_t         *buffer, *value;
     njs_opaque_value_t  result;
@@ -1714,15 +1715,39 @@ njs_fs_read(njs_vm_t *vm, njs_value_t *args, njs_uint_t nargs,
      */
 
     buffer = njs_arg(args, nargs, fd_offset + 1);
-    ret = njs_value_buffer_get(vm, buffer, &data);
-    if (njs_slow_path(ret != NJS_OK)) {
-        return NJS_ERROR;
-    }
 
     ret = njs_value_to_integer(vm, njs_arg(args, nargs, fd_offset + 2),
                                &offset);
     if (njs_slow_path(ret != NJS_OK)) {
         return ret;
+    }
+
+    has_length = 0;
+    length = 0;
+
+    value = njs_arg(args, nargs, fd_offset + 3);
+
+    if (!njs_value_is_undefined(value)) {
+        ret = njs_value_to_integer(vm, value, &length);
+        if (njs_slow_path(ret != NJS_OK)) {
+            return ret;
+        }
+
+        has_length = 1;
+    }
+
+    value = njs_arg(args, nargs, fd_offset + 4);
+
+    if (!njs_value_is_null_or_undefined(value)) {
+        ret = njs_value_to_integer(vm, value, &pos);
+        if (njs_slow_path(ret != NJS_OK)) {
+            return ret;
+        }
+    }
+
+    ret = njs_value_buffer_get(vm, buffer, &data);
+    if (njs_slow_path(ret != NJS_OK)) {
+        return NJS_ERROR;
     }
 
     if (njs_slow_path(offset < 0 || (size_t) offset > data.length)) {
@@ -1734,14 +1759,7 @@ njs_fs_read(njs_vm_t *vm, njs_value_t *args, njs_uint_t nargs,
     data.length -= offset;
     data.start += offset;
 
-    value = njs_arg(args, nargs, fd_offset + 3);
-
-    if (!njs_value_is_undefined(value)) {
-        ret = njs_value_to_integer(vm, value, &length);
-        if (njs_slow_path(ret != NJS_OK)) {
-            return ret;
-        }
-
+    if (has_length) {
         if (njs_slow_path(length < 0 || (size_t) length > data.length)) {
             njs_vm_range_error(vm, "length is out of range (must be <= %z)",
                                data.length);
@@ -1749,15 +1767,6 @@ njs_fs_read(njs_vm_t *vm, njs_value_t *args, njs_uint_t nargs,
         }
 
         data.length = length;
-    }
-
-    value = njs_arg(args, nargs, fd_offset + 4);
-
-    if (!njs_value_is_null_or_undefined(value)) {
-        ret = njs_value_to_integer(vm, value, &pos);
-        if (njs_slow_path(ret != NJS_OK)) {
-            return ret;
-        }
     }
 
     if (pos == -1) {
@@ -1858,7 +1867,7 @@ njs_fs_read_file(njs_vm_t *vm, njs_value_t *args, njs_uint_t nargs,
         }
     }
 
-    fd = open(path, flags);
+    fd = open(path, flags, 0666);
     if (njs_slow_path(fd < 0)) {
         ret = njs_fs_error(vm, "open", strerror(errno), path, errno, &result);
         goto done;
@@ -2019,11 +2028,12 @@ njs_fs_readdir(njs_vm_t *vm, njs_value_t *args, njs_uint_t nargs,
 
         value = njs_vm_array_push(vm, njs_value_arg(&result));
         if (njs_slow_path(value == NULL)) {
+            ret = NJS_ERROR;
             goto done;
         }
 
         if (encoding == NULL) {
-            ret = njs_buffer_set(vm, njs_value_arg(&ename), s.start, s.length);
+            ret = njs_buffer_new(vm, njs_value_arg(&ename), s.start, s.length);
 
         } else {
             ret = encoding->encode(vm, njs_value_arg(&ename), &s);
@@ -2568,6 +2578,7 @@ njs_fs_write(njs_vm_t *vm, njs_value_t *args, njs_uint_t nargs,
     ssize_t                      n;
     njs_int_t                    ret;
     njs_str_t                    data;
+    njs_bool_t                   has_length;
     njs_uint_t                   fd_offset;
     njs_value_t                  *buffer, *value;
     njs_opaque_value_t           result;
@@ -2622,15 +2633,38 @@ njs_fs_write(njs_vm_t *vm, njs_value_t *args, njs_uint_t nargs,
      * fs.writeSync(fd, buffer, offset[, length[, position]])
      */
 
-    ret = njs_vm_value_to_bytes(vm, &data, buffer);
-    if (njs_slow_path(ret != NJS_OK)) {
-        return NJS_ERROR;
-    }
-
     ret = njs_value_to_integer(vm, njs_arg(args, nargs, fd_offset + 2),
                                &offset);
     if (njs_slow_path(ret != NJS_OK)) {
         return ret;
+    }
+
+    has_length = 0;
+    length = 0;
+
+    value = njs_arg(args, nargs, fd_offset + 3);
+
+    if (!njs_value_is_undefined(value)) {
+        ret = njs_value_to_integer(vm, value, &length);
+        if (njs_slow_path(ret != NJS_OK)) {
+            return ret;
+        }
+
+        has_length = 1;
+    }
+
+    value = njs_arg(args, nargs, fd_offset + 4);
+
+    if (!njs_value_is_null_or_undefined(value)) {
+        ret = njs_value_to_integer(vm, value, &pos);
+        if (njs_slow_path(ret != NJS_OK)) {
+            return ret;
+        }
+    }
+
+    ret = njs_vm_value_to_bytes(vm, &data, buffer);
+    if (njs_slow_path(ret != NJS_OK)) {
+        return NJS_ERROR;
     }
 
     if (njs_slow_path(offset < 0 || (size_t) offset > data.length)) {
@@ -2642,14 +2676,7 @@ njs_fs_write(njs_vm_t *vm, njs_value_t *args, njs_uint_t nargs,
     data.length -= offset;
     data.start += offset;
 
-    value = njs_arg(args, nargs, fd_offset + 3);
-
-    if (!njs_value_is_undefined(value)) {
-        ret = njs_value_to_integer(vm, value, &length);
-        if (njs_slow_path(ret != NJS_OK)) {
-            return ret;
-        }
-
+    if (has_length) {
         if (njs_slow_path(length < 0 || (size_t) length > data.length)) {
             njs_vm_range_error(vm, "length is out of range (must be <= %z)",
                                data.length);
@@ -2657,15 +2684,6 @@ njs_fs_write(njs_vm_t *vm, njs_value_t *args, njs_uint_t nargs,
         }
 
         data.length = length;
-    }
-
-    value = njs_arg(args, nargs, fd_offset + 4);
-
-    if (!njs_value_is_null_or_undefined(value)) {
-        ret = njs_value_to_integer(vm, value, &pos);
-        if (njs_slow_path(ret != NJS_OK)) {
-            return ret;
-        }
     }
 
 process:
@@ -2802,8 +2820,8 @@ njs_fs_write_file(njs_vm_t *vm, njs_value_t *args, njs_uint_t nargs,
 
     flags |= ((magic >> 2) == NJS_FS_APPEND) ? O_APPEND : O_TRUNC;
 
-    md = njs_fs_mode(vm, njs_value_arg(&mode), 0666);
-    if (njs_slow_path(md == (mode_t) -1)) {
+    ret = njs_fs_mode(vm, njs_value_arg(&mode), 0666, &md);
+    if (njs_slow_path(ret != NJS_OK)) {
         return NJS_ERROR;
     }
 
@@ -3005,73 +3023,96 @@ struct njs_ftw_trace_s {
 
 
 static int
-njs_ftw(char *path, njs_file_tree_walk_cb_t cb, int fd_limit,
+njs_ftw(int dirfd, const char *name, njs_file_tree_walk_cb_t cb, int fd_limit,
     njs_ftw_flags_t flags, njs_ftw_trace_t *parent)
 {
-    int              type, ret, dfd;
+    int              type, ret, dfd, oflags, err;
     DIR              *d;
-    size_t           base, len, length;
+    size_t           length;
     const char       *d_name;
     struct stat      st;
     struct dirent    *entry;
     njs_ftw_trace_t  trace, *h;
 
-    ret = (flags & NJS_FTW_PHYS) ? lstat(path, &st) : stat(path, &st);
+    d = NULL;
+    dfd = -1;
 
-    if (ret < 0) {
-        if (!(flags & NJS_FTW_PHYS) && errno == ENOENT && !lstat(path, &st)) {
-            type = NJS_FTW_SLN;
+    /*
+     * Entries are looked up relative to the already opened parent
+     * directory, so a path component replaced with a symlink while
+     * walking cannot redirect the walk outside of the tree.
+     */
 
-        } else if (errno != EACCES) {
-            return NJS_ERROR;
-
-        } else {
-            type = NJS_FTW_NS;
-        }
-
-    } else if (S_ISDIR(st.st_mode)) {
+    if (parent == NULL) {
         type = (flags & NJS_FTW_DEPTH) ? NJS_FTW_DP : NJS_FTW_D;
 
-    } else if (S_ISLNK(st.st_mode)) {
-        type = (flags & NJS_FTW_PHYS) ? NJS_FTW_SL : NJS_FTW_SLN;
-
     } else {
-        type = NJS_FTW_F;
+        ret = fstatat(dirfd, name, &st,
+                      (flags & NJS_FTW_PHYS) ? AT_SYMLINK_NOFOLLOW : 0);
+
+        if (ret < 0) {
+            if (!(flags & NJS_FTW_PHYS) && errno == ENOENT
+                && !fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW))
+            {
+                type = NJS_FTW_SLN;
+
+            } else if (errno != EACCES) {
+                return NJS_ERROR;
+
+            } else {
+                type = NJS_FTW_NS;
+            }
+
+        } else if (S_ISDIR(st.st_mode)) {
+            type = (flags & NJS_FTW_DEPTH) ? NJS_FTW_DP : NJS_FTW_D;
+
+        } else if (S_ISLNK(st.st_mode)) {
+            type = (flags & NJS_FTW_PHYS) ? NJS_FTW_SL : NJS_FTW_SLN;
+
+        } else {
+            type = NJS_FTW_F;
+        }
+    }
+
+    if (type == NJS_FTW_D || type == NJS_FTW_DP) {
+        oflags = O_RDONLY | O_DIRECTORY;
+
+        if (flags & NJS_FTW_PHYS) {
+            oflags |= O_NOFOLLOW;
+        }
+
+        dfd = openat(dirfd, name, oflags);
+        if (dfd < 0) {
+            if (errno != EACCES || parent == NULL) {
+                return NJS_ERROR;
+            }
+
+            type = NJS_FTW_DNR;
+
+        } else if (fstat(dfd, &st) != 0) {
+            ret = NJS_ERROR;
+            goto done;
+        }
     }
 
     if ((flags & NJS_FTW_MOUNT) && parent != NULL && st.st_dev != parent->dev) {
-        return NJS_OK;
+        ret = NJS_OK;
+        goto done;
     }
 
     for (h = parent; h != NULL; h = h->chain) {
         if (h->dev == st.st_dev && h->ino == st.st_ino) {
-            return NJS_OK;
+            ret = NJS_OK;
+            goto done;
         }
     }
-
-    len = njs_strlen(path);
-    base = len && (path[len - 1] == '/') ? len - 1 : len;
 
     trace.chain = parent;
     trace.dev = st.st_dev;
     trace.ino = st.st_ino;
 
-    d = NULL;
-    dfd = -1;
-
-    if (type == NJS_FTW_D || type == NJS_FTW_DP) {
-        dfd = open(path, O_RDONLY);
-        if (dfd < 0) {
-            if (errno != EACCES) {
-                return NJS_ERROR;
-            }
-
-            type = NJS_FTW_DNR;
-        }
-    }
-
     if (!(flags & NJS_FTW_DEPTH)) {
-        ret = cb(path, &st, type);
+        ret = cb(dirfd, name, &st, type);
         if (njs_slow_path(ret != 0)) {
             goto done;
         }
@@ -3100,17 +3141,8 @@ njs_ftw(char *path, njs_file_tree_walk_cb_t cb, int fd_limit,
                 continue;
             }
 
-            if (njs_slow_path(length >= (NJS_MAX_PATH - len))) {
-                errno = ENAMETOOLONG;
-                ret = NJS_ERROR;
-                goto done;
-            }
-
-            path[base] = '/';
-            memcpy(&path[base + 1], d_name, length + njs_length("\0"));
-
             if (fd_limit != 0) {
-                ret = njs_ftw(path, cb, fd_limit - 1, flags, &trace);
+                ret = njs_ftw(dfd, d_name, cb, fd_limit - 1, flags, &trace);
                 if (njs_slow_path(ret != 0)) {
                     goto done;
                 }
@@ -3122,10 +3154,8 @@ njs_ftw(char *path, njs_file_tree_walk_cb_t cb, int fd_limit,
         dfd = -1;
     }
 
-    path[len] = '\0';
-
     if (flags & NJS_FTW_DEPTH) {
-        ret = cb(path, &st, type);
+        ret = cb(dirfd, name, &st, type);
         if (njs_slow_path(ret != 0)) {
             return ret;
         }
@@ -3135,6 +3165,8 @@ njs_ftw(char *path, njs_file_tree_walk_cb_t cb, int fd_limit,
 
 done:
 
+    err = errno;
+
     if (d != NULL) {
         /* closedir() also closes underlying dfd. */
         (void) closedir(d);
@@ -3143,6 +3175,7 @@ done:
         (void) close(dfd);
     }
 
+    errno = err;
     return ret;
 }
 
@@ -3151,8 +3184,9 @@ static njs_int_t
 njs_file_tree_walk(const char *path, njs_file_tree_walk_cb_t cb, int fd_limit,
     njs_ftw_flags_t flags)
 {
-    size_t  len;
-    char    pathbuf[NJS_MAX_PATH + 1];
+    size_t      len;
+    const char  *base;
+    char        pathbuf[NJS_MAX_PATH + 1];
 
     len = njs_strlen(path);
     if (njs_slow_path(len > NJS_MAX_PATH)) {
@@ -3160,18 +3194,40 @@ njs_file_tree_walk(const char *path, njs_file_tree_walk_cb_t cb, int fd_limit,
         return -1;
     }
 
-    memcpy(pathbuf, path, len + 1);
+    while (len > 1 && path[len - 1] == '/') {
+        len--;
+    }
 
-    return njs_ftw(pathbuf, cb, fd_limit, flags, NULL);
+    memcpy(pathbuf, path, len);
+    pathbuf[len] = '\0';
+
+    base = pathbuf + len;
+    while (base > pathbuf && base[-1] != '/') {
+        base--;
+    }
+
+    if ((base[0] == '.' && base[1] == '\0')
+        || (base[0] == '.' && base[1] == '.' && base[2] == '\0'))
+    {
+        errno = EINVAL;
+        return -1;
+    }
+
+    return njs_ftw(AT_FDCWD, pathbuf, cb, fd_limit, flags, NULL);
 }
 
 
 static njs_int_t
-njs_fs_rmtree_cb(const char *path, const struct stat *sb, njs_ftw_type_t type)
+njs_fs_rmtree_cb(int dirfd, const char *name, const struct stat *sb,
+    njs_ftw_type_t type)
 {
+    int        rflags;
     njs_int_t  ret;
 
-    ret = remove(path);
+    rflags = (type == NJS_FTW_DP || type == NJS_FTW_D || type == NJS_FTW_DNR)
+             ? AT_REMOVEDIR : 0;
+
+    ret = unlinkat(dirfd, name, rflags);
     if (ret != 0) {
         return NJS_ERROR;
     }
@@ -3256,15 +3312,14 @@ static int
 njs_fs_flags(njs_vm_t *vm, njs_value_t *value, int default_flags)
 {
     njs_str_t       flags;
-    njs_int_t       ret;
     njs_fs_entry_t  *fl;
 
-    if (njs_value_is_undefined(value)) {
+    if (njs_value_is_null_or_undefined(value)) {
         return default_flags;
     }
 
-    ret = njs_value_to_string(vm, value, value);
-    if (njs_slow_path(ret != NJS_OK)) {
+    if (njs_slow_path(!njs_value_is_string(value))) {
+        njs_vm_type_error(vm, "\"flags\" must be a string");
         return -1;
     }
 
@@ -3282,25 +3337,72 @@ njs_fs_flags(njs_vm_t *vm, njs_value_t *value, int default_flags)
 }
 
 
-static mode_t
-njs_fs_mode(njs_vm_t *vm, njs_value_t *value, mode_t default_mode)
+static njs_int_t
+njs_fs_mode(njs_vm_t *vm, njs_value_t *value, mode_t default_mode,
+    mode_t *mode)
 {
-    int64_t    i64;
-    njs_int_t  ret;
+    double     num;
+    u_char     *p, *end;
+    uint64_t   octal;
+    njs_str_t  str;
 
-    /* GCC complains about uninitialized i64. */
-    i64 = 0;
-
-    if (njs_value_is_undefined(value)) {
-        return default_mode;
+    if (njs_value_is_null_or_undefined(value)) {
+        *mode = default_mode;
+        return NJS_OK;
     }
 
-    ret = njs_value_to_integer(vm, value, &i64);
-    if (njs_slow_path(ret != NJS_OK)) {
-        return (mode_t) -1;
+    if (njs_value_is_string(value)) {
+        njs_value_string_get(vm, value, &str);
+
+        if (str.length == 0) {
+            goto invalid;
+        }
+
+        octal = 0;
+        end = str.start + str.length;
+
+        for (p = str.start; p < end; p++) {
+            if (*p < '0' || *p > '7') {
+                goto invalid;
+            }
+
+            octal = octal * 8 + (*p - '0');
+
+            if (octal > UINT32_MAX) {
+                goto range;
+            }
+        }
+
+        *mode = (mode_t) octal;
+        return NJS_OK;
     }
 
-    return (mode_t) i64;
+    if (!njs_value_is_number(value)) {
+        goto invalid;
+    }
+
+    num = njs_value_number(value);
+
+    if (!(num >= 0 && num <= UINT32_MAX) || num != (uint32_t) num) {
+        goto range;
+    }
+
+    *mode = (mode_t) num;
+
+    return NJS_OK;
+
+invalid:
+
+    njs_vm_type_error(vm, "\"mode\" must be a number or an octal string");
+
+    return NJS_ERROR;
+
+range:
+
+    njs_vm_range_error(vm, "\"mode\" must be an integer in the range "
+                       "0..4294967295");
+
+    return NJS_ERROR;
 }
 
 

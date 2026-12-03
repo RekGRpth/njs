@@ -1156,7 +1156,7 @@ static JSValue
 qjs_text_encoder_encode_into(JSContext *cx, JSValueConst this_val, int argc,
     JSValueConst *argv)
 {
-    int                   read, written;
+    int                   rc, read, written;
     void                  *te;
     size_t                size;
     u_char                *to, *to_end;
@@ -1175,14 +1175,19 @@ qjs_text_encoder_encode_into(JSContext *cx, JSValueConst this_val, int argc,
         return JS_ThrowTypeError(cx, "The input argument must be a string");
     }
 
+    rc = qjs_is_uint8_array(cx, argv[1]);
+    if (rc <= 0) {
+        if (rc == 0) {
+            return JS_ThrowTypeError(cx, "The output argument must be a"
+                                     " Uint8Array");
+        }
+
+        return JS_EXCEPTION;
+    }
+
     ret = qjs_typed_array_data(cx, argv[1], &dst);
     if (JS_IsException(ret)) {
         return ret;
-    }
-
-    if (!qjs_is_uint8_array(cx, argv[1])) {
-        return JS_ThrowTypeError(cx, "The output argument must be a"
-                                 " Uint8Array");
     }
 
     utf8.start = (u_char *) JS_ToCStringLen(cx, &utf8.length, argv[0]);
@@ -1244,91 +1249,30 @@ qjs_text_encoder_encode_into(JSContext *cx, JSValueConst this_val, int argc,
     return ret;
 }
 
-int
-qjs_to_bytes(JSContext *ctx, qjs_bytes_t *bytes, JSValueConst value)
-{
-    size_t   byte_offset, byte_length;
-    JSValue  val;
-
-    if (JS_IsString(value)) {
-        goto string;
-    }
-
-    /* GCC complains about uninitialized variables. */
-
-    byte_offset = 0;
-    byte_length = 0;
-
-    val = JS_GetTypedArrayBuffer(ctx, value, &byte_offset, &byte_length, NULL);
-    if (!JS_IsException(val)) {
-        bytes->start = JS_GetArrayBuffer(ctx, &bytes->length, val);
-
-        JS_FreeValue(ctx, val);
-
-        if (bytes->start != NULL) {
-            bytes->tag = JS_TAG_OBJECT;
-            bytes->start += byte_offset;
-            bytes->length = byte_length;
-            return 0;
-        }
-    }
-
-    bytes->start = JS_GetArrayBuffer(ctx, &bytes->length, value);
-    if (bytes->start != NULL) {
-        bytes->tag = JS_TAG_OBJECT;
-        return 0;
-    }
-
-    if (!JS_IsString(value)) {
-        val = JS_ToString(ctx, value);
-
-        bytes->start = (u_char *) JS_ToCStringLen(ctx, &bytes->length, val);
-
-        JS_FreeValue(ctx, val);
-
-        if (bytes->start == NULL) {
-            return -1;
-        }
-    }
-
-string:
-
-    bytes->tag = JS_TAG_STRING;
-    bytes->start = (u_char *) JS_ToCStringLen(ctx, &bytes->length, value);
-
-    return (bytes->start != NULL) ? 0 : -1;
-}
-
-
-void
-qjs_bytes_free(JSContext *ctx, qjs_bytes_t *bytes)
-{
-    if (bytes->tag == JS_TAG_STRING) {
-        JS_FreeCString(ctx, (char *) bytes->start);
-    }
-}
-
 
 JSValue
 qjs_typed_array_data(JSContext *ctx, JSValueConst value, njs_str_t *data)
 {
-    size_t   byte_offset, byte_length;
+    size_t   byte_offset, byte_length, bytes_per_element;
     JSValue  ab;
 
     /* GCC complains about uninitialized variables. */
 
     byte_offset = 0;
     byte_length = 0;
+    bytes_per_element = 1;
 
     /* TODO: DataView. */
 
     ab = JS_GetTypedArrayBuffer(ctx, value, &byte_offset, &byte_length,
-                                   NULL);
+                                &bytes_per_element);
     if (JS_IsException(ab)) {
         data->start = JS_GetArrayBuffer(ctx, &data->length, value);
         if (data->start == NULL) {
             return JS_EXCEPTION;
         }
+
+        JS_FreeValue(ctx, JS_GetException(ctx));
 
         return JS_UNDEFINED;
     }
@@ -1339,6 +1283,10 @@ qjs_typed_array_data(JSContext *ctx, JSValueConst value, njs_str_t *data)
 
     if (data->start == NULL) {
         return JS_EXCEPTION;
+    }
+
+    if (byte_length > data->length - byte_offset) {
+        byte_length = (data->length - byte_offset) & ~(bytes_per_element - 1);
     }
 
     data->start += byte_offset;

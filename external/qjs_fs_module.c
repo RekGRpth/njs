@@ -128,7 +128,7 @@ typedef struct {
 } qjs_fs_entry_t;
 
 
-typedef int (*qjs_file_tree_walk_cb_t)(const char *, const struct stat *,
+typedef int (*qjs_file_tree_walk_cb_t)(int, const char *, const struct stat *,
      qjs_ftw_type_t);
 
 
@@ -194,7 +194,8 @@ static JSValue qjs_fs_error(JSContext *cx, const char *syscall,
 static JSValue qjs_fs_encode(JSContext *cx,
     const qjs_buffer_encoding_t *encoding, njs_str_t *str);
 static int qjs_fs_flags(JSContext *cx, JSValue value, int default_flags);
-static mode_t qjs_fs_mode(JSContext *cx, JSValue value, mode_t default_mode);
+static int qjs_fs_mode(JSContext *cx, JSValue value, mode_t default_mode,
+    mode_t *mode);
 static JSModuleDef *qjs_fs_init(JSContext *cx, const char *name);
 
 
@@ -398,8 +399,7 @@ qjs_fs_access(JSContext *cx, JSValueConst this_val, int argc,
     }
 
     if (JS_IsNumber(mode)) {
-        md = qjs_fs_mode(cx, mode, F_OK);
-        if (md == -1) {
+        if (JS_ToInt32(cx, &md, mode) < 0) {
             return JS_EXCEPTION;
         }
 
@@ -565,7 +565,7 @@ static JSValue
 qjs_fs_mkdir(JSContext *cx, JSValueConst this_val, int argc,
     JSValueConst *argv, int calltype)
 {
-    int      recursive;
+    int      rc, recursive;
     char     *path;
     mode_t   md;
     JSValue  callback, v, options, result;
@@ -597,31 +597,39 @@ qjs_fs_mkdir(JSContext *cx, JSValueConst this_val, int argc,
     md = 0777;
     recursive = 0;
 
-    if (JS_IsNumber(options)) {
-        md = qjs_fs_mode(cx, options, 0777);
-        if (md == (mode_t) -1) {
+    if (JS_IsNumber(options) || JS_IsString(options)) {
+        if (qjs_fs_mode(cx, options, 0777, &md) < 0) {
             return JS_EXCEPTION;
         }
 
     } else if (!JS_IsUndefined(options)) {
         if (!JS_IsObject(options)) {
-            JS_ThrowTypeError(cx, "Unknown options type (a number or object "
-                              "required)");
+            JS_ThrowTypeError(cx, "Unknown options type (a number, string "
+                              "or object required)");
             return JS_EXCEPTION;
         }
 
         v = JS_GetPropertyStr(cx, options, "mode");
-        if (!JS_IsUndefined(v) && !JS_IsException(v)) {
-            md = qjs_fs_mode(cx, v, 0777);
-            if (md == (mode_t) -1) {
-                JS_FreeValue(cx, v);
+        if (JS_IsException(v)) {
+            return JS_EXCEPTION;
+        }
+
+        if (!JS_IsUndefined(v)) {
+            rc = qjs_fs_mode(cx, v, 0777, &md);
+            JS_FreeValue(cx, v);
+            if (rc < 0) {
                 return JS_EXCEPTION;
             }
         }
 
         v = JS_GetPropertyStr(cx, options, "recursive");
-        if (!JS_IsUndefined(v) && !JS_IsException(v)) {
+        if (JS_IsException(v)) {
+            return JS_EXCEPTION;
+        }
+
+        if (!JS_IsUndefined(v)) {
             recursive = JS_ToBool(cx, v);
+            JS_FreeValue(cx, v);
         }
     }
 
@@ -655,8 +663,7 @@ qjs_fs_open(JSContext *cx, JSValueConst this_val, int argc, JSValueConst *argv,
         return JS_EXCEPTION;
     }
 
-    md = qjs_fs_mode(cx, argv[2], 0666);
-    if (md == (mode_t) -1) {
+    if (qjs_fs_mode(cx, argv[2], 0666, &md) < 0) {
         return JS_EXCEPTION;
     }
 
@@ -752,7 +759,7 @@ static JSValue
 qjs_fs_read(JSContext *cx, JSValueConst this_val, int argc,
     JSValueConst *argv, int calltype)
 {
-    int        fd, fd_offset;
+    int        fd, fd_offset, has_length;
     int64_t    length, pos, offset;
     ssize_t    n;
     JSValue    ret, result;
@@ -776,13 +783,32 @@ qjs_fs_read(JSContext *cx, JSValueConst this_val, int argc,
         }
     }
 
+    if (JS_ToInt64(cx, &offset, argv[fd_offset + 2]) < 0) {
+        return JS_EXCEPTION;
+    }
+
+    has_length = 0;
+    length = 0;
+
+    if (!JS_IsUndefined(argv[fd_offset + 3])) {
+        if (JS_ToInt64(cx, &length, argv[fd_offset + 3]) < 0) {
+            return JS_EXCEPTION;
+        }
+
+        has_length = 1;
+    }
+
+    pos = -1;
+
+    if (!JS_IsNullOrUndefined(argv[fd_offset + 4])) {
+        if (JS_ToInt64(cx, &pos, argv[fd_offset + 4]) < 0) {
+            return JS_EXCEPTION;
+        }
+    }
+
     ret = qjs_typed_array_data(cx, argv[fd_offset + 1], &buffer);
     if (JS_IsException(ret)) {
         return ret;
-    }
-
-    if (JS_ToInt64(cx, &offset, argv[fd_offset + 2]) < 0) {
-        return JS_EXCEPTION;
     }
 
     if (offset < 0 || (size_t) offset > buffer.length) {
@@ -794,11 +820,7 @@ qjs_fs_read(JSContext *cx, JSValueConst this_val, int argc,
     buffer.length -= offset;
     buffer.start += offset;
 
-    if (!JS_IsUndefined(argv[fd_offset + 3])) {
-        if (JS_ToInt64(cx, &length, argv[fd_offset + 3]) < 0) {
-            return JS_EXCEPTION;
-        }
-
+    if (has_length) {
         if (length < 0 || (size_t) length > buffer.length) {
             JS_ThrowRangeError(cx, "length is out of range (must be <= %zu)",
                                buffer.length);
@@ -806,14 +828,6 @@ qjs_fs_read(JSContext *cx, JSValueConst this_val, int argc,
         }
 
         buffer.length = length;
-    }
-
-    pos = -1;
-
-    if (!JS_IsNullOrUndefined(argv[fd_offset + 4])) {
-        if (JS_ToInt64(cx, &pos, argv[fd_offset + 4]) < 0) {
-            return JS_EXCEPTION;
-        }
     }
 
     if (pos == -1) {
@@ -916,16 +930,24 @@ qjs_fs_read_file(JSContext *cx, JSValueConst this_val, int argc,
         }
 
         v = JS_GetPropertyStr(cx, options, "flag");
-        if (!JS_IsUndefined(v) && !JS_IsException(v)) {
+        if (JS_IsException(v)) {
+            return JS_EXCEPTION;
+        }
+
+        if (!JS_IsUndefined(v)) {
             flags = qjs_fs_flags(cx, v, O_RDONLY);
+            JS_FreeValue(cx, v);
             if (flags == -1) {
-                JS_FreeValue(cx, v);
                 return JS_EXCEPTION;
             }
         }
 
         v = JS_GetPropertyStr(cx, options, "encoding");
-        if (!JS_IsUndefined(v) && !JS_IsException(v)) {
+        if (JS_IsException(v)) {
+            return JS_EXCEPTION;
+        }
+
+        if (!JS_IsUndefined(v)) {
             encode = v;
         }
     }
@@ -941,7 +963,7 @@ qjs_fs_read_file(JSContext *cx, JSValueConst this_val, int argc,
 
     JS_FreeValue(cx, encode);
 
-    fd = open(path, flags);
+    fd = open(path, flags, 0666);
     if (fd < 0) {
         result = qjs_fs_error(cx, "open", strerror(errno), path, errno);
         goto done;
@@ -1034,7 +1056,11 @@ qjs_fs_readlink(JSContext *cx, JSValueConst this_val, int argc,
         }
 
         v = JS_GetPropertyStr(cx, options, "encoding");
-        if (!JS_IsUndefined(v) && !JS_IsException(v)) {
+        if (JS_IsException(v)) {
+            return JS_EXCEPTION;
+        }
+
+        if (!JS_IsUndefined(v)) {
             encode = v;
         }
     }
@@ -1173,13 +1199,23 @@ qjs_fs_readdir(JSContext *cx, JSValueConst this_val, int argc,
         }
 
         v = JS_GetPropertyStr(cx, options, "encoding");
-        if (!JS_IsUndefined(v) && !JS_IsException(v)) {
+        if (JS_IsException(v)) {
+            return JS_EXCEPTION;
+        }
+
+        if (!JS_IsUndefined(v)) {
             encode = v;
         }
 
         v = JS_GetPropertyStr(cx, options, "withFileTypes");
-        if (!JS_IsUndefined(v) && !JS_IsException(v)) {
+        if (JS_IsException(v)) {
+            JS_FreeValue(cx, encode);
+            return JS_EXCEPTION;
+        }
+
+        if (!JS_IsUndefined(v)) {
             types = JS_ToBool(cx, v);
+            JS_FreeValue(cx, v);
         }
     }
 
@@ -1213,7 +1249,7 @@ qjs_fs_readdir(JSContext *cx, JSValueConst this_val, int argc,
 
     result = JS_NewArray(cx);
     if (JS_IsException(result)) {
-        return JS_EXCEPTION;
+        goto done;
     }
 
     for ( ;; ) {
@@ -1244,29 +1280,32 @@ qjs_fs_readdir(JSContext *cx, JSValueConst this_val, int argc,
 
         ename = qjs_fs_encode(cx, encoding, &str);
         if (JS_IsException(ename)) {
-            JS_FreeValue(cx, result);
-            goto done;
+            goto fail;
         }
 
         if (!types) {
             if (JS_DefinePropertyValueUint32(cx, result, idx++, ename, 0) < 0) {
-                JS_FreeValue(cx, result);
-                goto done;
+                goto fail;
             }
 
         } else {
             v = qjs_fs_dirent_create(cx, ename, entry);
             if (JS_IsException(v)) {
-                JS_FreeValue(cx, result);
-                goto done;
+                goto fail;
             }
 
             if (JS_DefinePropertyValueUint32(cx, result, idx++, v, 0) < 0) {
-                JS_FreeValue(cx, result);
-                goto done;
+                goto fail;
             }
         }
     }
+
+    goto done;
+
+fail:
+
+    JS_FreeValue(cx, result);
+    result = JS_EXCEPTION;
 
 done:
 
@@ -1329,7 +1368,11 @@ qjs_fs_realpath(JSContext *cx, JSValueConst this_val, int argc,
         }
 
         v = JS_GetPropertyStr(cx, options, "encoding");
-        if (!JS_IsUndefined(v) && !JS_IsException(v)) {
+        if (JS_IsException(v)) {
+            return JS_EXCEPTION;
+        }
+
+        if (!JS_IsUndefined(v)) {
             encode = v;
         }
     }
@@ -1429,73 +1472,96 @@ struct qjs_ftw_trace_s {
 
 
 static int
-qjs_ftw(char *path, qjs_file_tree_walk_cb_t cb, int fd_limit,
+qjs_ftw(int dirfd, const char *name, qjs_file_tree_walk_cb_t cb, int fd_limit,
     qjs_ftw_flags_t flags, qjs_ftw_trace_t *parent)
 {
-    int              type, ret, dfd;
+    int              type, ret, dfd, oflags, err;
     DIR              *d;
-    size_t           base, len, length;
+    size_t           length;
     const char       *d_name;
     struct stat      st;
     struct dirent    *entry;
     qjs_ftw_trace_t  trace, *h;
 
-    ret = (flags & QJS_FTW_PHYS) ? lstat(path, &st) : stat(path, &st);
+    d = NULL;
+    dfd = -1;
 
-    if (ret < 0) {
-        if (!(flags & QJS_FTW_PHYS) && errno == ENOENT && !lstat(path, &st)) {
-            type = QJS_FTW_SLN;
+    /*
+     * Entries are looked up relative to the already opened parent
+     * directory, so a path component replaced with a symlink while
+     * walking cannot redirect the walk outside of the tree.
+     */
 
-        } else if (errno != EACCES) {
-            return -1;
-
-        } else {
-            type = QJS_FTW_NS;
-        }
-
-    } else if (S_ISDIR(st.st_mode)) {
+    if (parent == NULL) {
         type = (flags & QJS_FTW_DEPTH) ? QJS_FTW_DP : QJS_FTW_D;
 
-    } else if (S_ISLNK(st.st_mode)) {
-        type = (flags & QJS_FTW_PHYS) ? QJS_FTW_SL : QJS_FTW_SLN;
-
     } else {
-        type = QJS_FTW_F;
+        ret = fstatat(dirfd, name, &st,
+                      (flags & QJS_FTW_PHYS) ? AT_SYMLINK_NOFOLLOW : 0);
+
+        if (ret < 0) {
+            if (!(flags & QJS_FTW_PHYS) && errno == ENOENT
+                && !fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW))
+            {
+                type = QJS_FTW_SLN;
+
+            } else if (errno != EACCES) {
+                return -1;
+
+            } else {
+                type = QJS_FTW_NS;
+            }
+
+        } else if (S_ISDIR(st.st_mode)) {
+            type = (flags & QJS_FTW_DEPTH) ? QJS_FTW_DP : QJS_FTW_D;
+
+        } else if (S_ISLNK(st.st_mode)) {
+            type = (flags & QJS_FTW_PHYS) ? QJS_FTW_SL : QJS_FTW_SLN;
+
+        } else {
+            type = QJS_FTW_F;
+        }
+    }
+
+    if (type == QJS_FTW_D || type == QJS_FTW_DP) {
+        oflags = O_RDONLY | O_DIRECTORY;
+
+        if (flags & QJS_FTW_PHYS) {
+            oflags |= O_NOFOLLOW;
+        }
+
+        dfd = openat(dirfd, name, oflags);
+        if (dfd < 0) {
+            if (errno != EACCES || parent == NULL) {
+                return -1;
+            }
+
+            type = QJS_FTW_DNR;
+
+        } else if (fstat(dfd, &st) != 0) {
+            ret = -1;
+            goto done;
+        }
     }
 
     if ((flags & QJS_FTW_MOUNT) && parent != NULL && st.st_dev != parent->dev) {
-        return 0;
+        ret = 0;
+        goto done;
     }
 
     for (h = parent; h != NULL; h = h->chain) {
         if (h->dev == st.st_dev && h->ino == st.st_ino) {
-            return 0;
+            ret = 0;
+            goto done;
         }
     }
-
-    len = strlen(path);
-    base = len && (path[len - 1] == '/') ? len - 1 : len;
 
     trace.chain = parent;
     trace.dev = st.st_dev;
     trace.ino = st.st_ino;
 
-    d = NULL;
-    dfd = -1;
-
-    if (type == QJS_FTW_D || type == QJS_FTW_DP) {
-        dfd = open(path, O_RDONLY);
-        if (dfd < 0) {
-            if (errno != EACCES) {
-                return -1;
-            }
-
-            type = QJS_FTW_DNR;
-        }
-    }
-
     if (!(flags & QJS_FTW_DEPTH)) {
-        ret = cb(path, &st, type);
+        ret = cb(dirfd, name, &st, type);
         if (ret != 0) {
             goto done;
         }
@@ -1524,17 +1590,8 @@ qjs_ftw(char *path, qjs_file_tree_walk_cb_t cb, int fd_limit,
                 continue;
             }
 
-            if (length >= (NJS_MAX_PATH - len)) {
-                errno = ENAMETOOLONG;
-                ret = -1;
-                goto done;
-            }
-
-            path[base] = '/';
-            memcpy(&path[base + 1], d_name, length + njs_length("\0"));
-
             if (fd_limit != 0) {
-                ret = qjs_ftw(path, cb, fd_limit - 1, flags, &trace);
+                ret = qjs_ftw(dfd, d_name, cb, fd_limit - 1, flags, &trace);
                 if (ret != 0) {
                     goto done;
                 }
@@ -1546,10 +1603,8 @@ qjs_ftw(char *path, qjs_file_tree_walk_cb_t cb, int fd_limit,
         dfd = -1;
     }
 
-    path[len] = '\0';
-
     if (flags & QJS_FTW_DEPTH) {
-        ret = cb(path, &st, type);
+        ret = cb(dirfd, name, &st, type);
         if (ret != 0) {
             return ret;
         }
@@ -1559,6 +1614,8 @@ qjs_ftw(char *path, qjs_file_tree_walk_cb_t cb, int fd_limit,
 
 done:
 
+    err = errno;
+
     if (d != NULL) {
         /* closedir() also closes underlying dfd. */
         (void) closedir(d);
@@ -1567,6 +1624,7 @@ done:
         (void) close(dfd);
     }
 
+    errno = err;
     return ret;
 }
 
@@ -1575,8 +1633,9 @@ static int
 qjs_file_tree_walk(const char *path, qjs_file_tree_walk_cb_t cb, int fd_limit,
     qjs_ftw_flags_t flags)
 {
-    size_t  len;
-    char    pathbuf[NJS_MAX_PATH + 1];
+    size_t      len;
+    const char  *base;
+    char        pathbuf[NJS_MAX_PATH + 1];
 
     len = strlen(path);
     if (len > NJS_MAX_PATH) {
@@ -1584,18 +1643,40 @@ qjs_file_tree_walk(const char *path, qjs_file_tree_walk_cb_t cb, int fd_limit,
         return -1;
     }
 
-    memcpy(pathbuf, path, len + 1);
+    while (len > 1 && path[len - 1] == '/') {
+        len--;
+    }
 
-    return qjs_ftw(pathbuf, cb, fd_limit, flags, NULL);
+    memcpy(pathbuf, path, len);
+    pathbuf[len] = '\0';
+
+    base = pathbuf + len;
+    while (base > pathbuf && base[-1] != '/') {
+        base--;
+    }
+
+    if ((base[0] == '.' && base[1] == '\0')
+        || (base[0] == '.' && base[1] == '.' && base[2] == '\0'))
+    {
+        errno = EINVAL;
+        return -1;
+    }
+
+    return qjs_ftw(AT_FDCWD, pathbuf, cb, fd_limit, flags, NULL);
 }
 
 
 static int
-qjs_fs_rmtree_cb(const char *path, const struct stat *sb, qjs_ftw_type_t type)
+qjs_fs_rmtree_cb(int dirfd, const char *name, const struct stat *sb,
+    qjs_ftw_type_t type)
 {
+    int        rflags;
     njs_int_t  ret;
 
-    ret = remove(path);
+    rflags = (type == QJS_FTW_DP || type == QJS_FTW_D || type == QJS_FTW_DNR)
+             ? AT_REMOVEDIR : 0;
+
+    ret = unlinkat(dirfd, name, rflags);
     if (ret != 0) {
         return NJS_ERROR;
     }
@@ -1671,8 +1752,13 @@ qjs_fs_rmdir(JSContext *cx, JSValueConst this_val, int argc,
         }
 
         v = JS_GetPropertyStr(cx, options, "recursive");
-        if (!JS_IsUndefined(v) && !JS_IsException(v)) {
+        if (JS_IsException(v)) {
+            return JS_EXCEPTION;
+        }
+
+        if (!JS_IsUndefined(v)) {
             recursive = JS_ToBool(cx, v);
+            JS_FreeValue(cx, v);
         }
     }
 
@@ -1835,15 +1921,27 @@ qjs_fs_stat(JSContext *cx, JSValueConst this_val, int argc, JSValueConst *argv,
         }
 
         value = JS_GetPropertyStr(cx, options, "bigint");
-        if (!JS_IsUndefined(value)) {
+        if (JS_IsException(value)) {
+            return JS_EXCEPTION;
+        }
+
+        if (JS_ToBool(cx, value)) {
+            JS_FreeValue(cx, value);
             JS_ThrowTypeError(cx, "\"bigint\" is not supported");
             return JS_EXCEPTION;
         }
 
+        JS_FreeValue(cx, value);
+
         if (calltype == QJS_FS_DIRECT) {
             value = JS_GetPropertyStr(cx, options, "throwIfNoEntry");
+            if (JS_IsException(value)) {
+                return JS_EXCEPTION;
+            }
+
             if (!JS_IsUndefined(value)) {
                 throw = JS_ToBool(cx, value);
+                JS_FreeValue(cx, value);
             }
         }
     }
@@ -1949,7 +2047,7 @@ static JSValue
 qjs_fs_write(JSContext *cx, JSValueConst this_val, int argc,
     JSValueConst *argv, int calltype)
 {
-    int                          fd, fd_offset;
+    int                          fd, fd_offset, has_length;
     u_char                       *to_free_content;
     int64_t                      length, pos, offset;
     ssize_t                      n;
@@ -2029,12 +2127,31 @@ qjs_fs_write(JSContext *cx, JSValueConst this_val, int argc,
      * fs.writeSync(fd, buffer, offset[, length[, position]])
      */
 
-    v = qjs_typed_array_data(cx, buffer, &content);
-    if (JS_IsException(v)) {
+    if (JS_ToInt64(cx, &offset, argv[fd_offset + 2]) < 0) {
         return JS_EXCEPTION;
     }
 
-    if (JS_ToInt64(cx, &offset, argv[fd_offset + 2]) < 0) {
+    has_length = 0;
+    length = 0;
+
+    v = argv[fd_offset + 3];
+    if (!JS_IsNullOrUndefined(v)) {
+        if (JS_ToInt64(cx, &length, v) < 0) {
+            return JS_EXCEPTION;
+        }
+
+        has_length = 1;
+    }
+
+    v = argv[fd_offset + 4];
+    if (!JS_IsNullOrUndefined(v)) {
+        if (JS_ToInt64(cx, &pos, v) < 0) {
+            return JS_EXCEPTION;
+        }
+    }
+
+    v = qjs_typed_array_data(cx, buffer, &content);
+    if (JS_IsException(v)) {
         return JS_EXCEPTION;
     }
 
@@ -2047,12 +2164,7 @@ qjs_fs_write(JSContext *cx, JSValueConst this_val, int argc,
     content.length -= offset;
     content.start += offset;
 
-    v = argv[fd_offset + 3];
-    if (!JS_IsNullOrUndefined(v)) {
-        if (JS_ToInt64(cx, &length, v) < 0) {
-            return JS_EXCEPTION;
-        }
-
+    if (has_length) {
         if (length < 0 || (size_t) length > content.length) {
             JS_ThrowRangeError(cx, "length is out of range (must be <= %zu)",
                                content.length);
@@ -2060,13 +2172,6 @@ qjs_fs_write(JSContext *cx, JSValueConst this_val, int argc,
         }
 
         content.length = length;
-    }
-
-    v = argv[fd_offset + 4];
-    if (!JS_IsNullOrUndefined(v)) {
-        if (JS_ToInt64(cx, &pos, v) < 0) {
-            return JS_EXCEPTION;
-        }
     }
 
 process:
@@ -2136,7 +2241,7 @@ static JSValue
 qjs_fs_write_file(JSContext *cx, JSValueConst this_val, int argc,
     JSValueConst *argv, int magic)
 {
-    int                          fd, flags, want_to_free_content;
+    int                          rc, fd, flags, want_to_free_content;
     u_char                       *p, *end;
     mode_t                       md;
     ssize_t                      n;
@@ -2187,25 +2292,37 @@ qjs_fs_write_file(JSContext *cx, JSValueConst this_val, int argc,
         }
 
         v = JS_GetPropertyStr(cx, options, "flag");
-        if (!JS_IsUndefined(v) && !JS_IsException(v)) {
+        if (JS_IsException(v)) {
+            return JS_EXCEPTION;
+        }
+
+        if (!JS_IsUndefined(v)) {
             flags = qjs_fs_flags(cx, v, O_CREAT | O_WRONLY);
+            JS_FreeValue(cx, v);
             if (flags == -1) {
-                JS_FreeValue(cx, v);
                 return JS_EXCEPTION;
             }
         }
 
         v = JS_GetPropertyStr(cx, options, "mode");
-        if (!JS_IsUndefined(v) && !JS_IsException(v)) {
-            md = qjs_fs_mode(cx, v, 0666);
-            if (md == (mode_t) -1) {
-                JS_FreeValue(cx, v);
+        if (JS_IsException(v)) {
+            return JS_EXCEPTION;
+        }
+
+        if (!JS_IsUndefined(v)) {
+            rc = qjs_fs_mode(cx, v, 0666, &md);
+            JS_FreeValue(cx, v);
+            if (rc < 0) {
                 return JS_EXCEPTION;
             }
         }
 
         v = JS_GetPropertyStr(cx, options, "encoding");
-        if (!JS_IsUndefined(v) && !JS_IsException(v)) {
+        if (JS_IsException(v)) {
+            return JS_EXCEPTION;
+        }
+
+        if (!JS_IsUndefined(v)) {
             encode = v;
         }
     }
@@ -2750,21 +2867,19 @@ qjs_fs_result(JSContext *cx, JSValue result, int calltype, JSValue callback)
 static int
 qjs_fs_flags(JSContext *cx, JSValue value, int default_flags)
 {
-    JSValue          ret;
     njs_str_t       flags;
     qjs_fs_entry_t  *fl;
 
-    if (JS_IsUndefined(value)) {
+    if (JS_IsNullOrUndefined(value)) {
         return default_flags;
     }
 
-    ret = JS_ToString(cx, value);
-    if (JS_IsException(ret)) {
+    if (!JS_IsString(value)) {
+        JS_ThrowTypeError(cx, "\"flags\" must be a string");
         return -1;
     }
 
-    flags.start = (u_char *) JS_ToCStringLen(cx, &flags.length, ret);
-    JS_FreeValue(cx, ret);
+    flags.start = (u_char *) JS_ToCStringLen(cx, &flags.length, value);
     if (flags.start == NULL) {
         return -1;
     }
@@ -2784,23 +2899,83 @@ qjs_fs_flags(JSContext *cx, JSValue value, int default_flags)
 }
 
 
-static mode_t
-qjs_fs_mode(JSContext *cx, JSValue value, mode_t default_mode)
+static int
+qjs_fs_mode(JSContext *cx, JSValue value, mode_t default_mode, mode_t *mode)
 {
-    int64_t  i64;
+    double        num;
+    size_t        len;
+    uint64_t      octal;
+    const char    *str;
+    const u_char  *p, *end;
 
-    /* GCC complains about uninitialized i64. */
-    i64 = 0;
-
-    if (JS_IsUndefined(value)) {
-        return default_mode;
+    if (JS_IsNullOrUndefined(value)) {
+        *mode = default_mode;
+        return 0;
     }
 
-    if (JS_ToInt64(cx, &i64, value) < 0) {
-        return (mode_t) -1;
+    if (JS_IsString(value)) {
+        str = JS_ToCStringLen(cx, &len, value);
+        if (str == NULL) {
+            return -1;
+        }
+
+        octal = 0;
+        p = (const u_char *) str;
+        end = p + len;
+
+        if (p == end) {
+            JS_FreeCString(cx, str);
+            goto invalid;
+        }
+
+        for ( /* void */ ; p < end; p++) {
+            if (*p < '0' || *p > '7') {
+                JS_FreeCString(cx, str);
+                goto invalid;
+            }
+
+            octal = octal * 8 + (*p - '0');
+
+            if (octal > UINT32_MAX) {
+                JS_FreeCString(cx, str);
+                goto range;
+            }
+        }
+
+        JS_FreeCString(cx, str);
+
+        *mode = (mode_t) octal;
+        return 0;
     }
 
-    return (mode_t) i64;
+    if (!JS_IsNumber(value)) {
+        goto invalid;
+    }
+
+    if (JS_ToFloat64(cx, &num, value) < 0) {
+        return -1;
+    }
+
+    if (!(num >= 0 && num <= UINT32_MAX) || num != (uint32_t) num) {
+        goto range;
+    }
+
+    *mode = (mode_t) num;
+
+    return 0;
+
+invalid:
+
+    JS_ThrowTypeError(cx, "\"mode\" must be a number or an octal string");
+
+    return -1;
+
+range:
+
+    JS_ThrowRangeError(cx, "\"mode\" must be an integer in the range "
+                       "0..4294967295");
+
+    return -1;
 }
 
 
@@ -2896,11 +3071,22 @@ static char *
 qjs_fs_path(JSContext *cx, char storage[NJS_MAX_PATH + 1], JSValue src,
     const char *prop_name)
 {
-    u_char       *p;
-    JSValue      val;
-    qjs_bytes_t  bytes;
+    u_char      *p;
+    JSValue     val;
+    njs_str_t   bytes;
+    const char  *cstr;
 
-    if (!JS_IsString(src)) {
+    cstr = NULL;
+
+    if (JS_IsString(src)) {
+        cstr = JS_ToCStringLen(cx, &bytes.length, src);
+        if (cstr == NULL) {
+            return NULL;
+        }
+
+        bytes.start = (u_char *) cstr;
+
+    } else {
         val = JS_GetTypedArrayBuffer(cx, src, NULL, NULL, NULL);
         if (JS_IsException(val)) {
             JS_ThrowTypeError(cx, "\"%s\" must be a string or Buffer",
@@ -2909,21 +3095,21 @@ qjs_fs_path(JSContext *cx, char storage[NJS_MAX_PATH + 1], JSValue src,
         }
 
         JS_FreeValue(cx, val);
-    }
 
-    if (qjs_to_bytes(cx, &bytes, src) != 0) {
-        return NULL;
+        if (JS_IsException(qjs_typed_array_data(cx, src, &bytes))) {
+            return NULL;
+        }
     }
 
     if (bytes.length > NJS_MAX_PATH - 1) {
-        qjs_bytes_free(cx, &bytes);
+        JS_FreeCString(cx, cstr);
         JS_ThrowRangeError(cx, "\"%s\" is too long >= %d", prop_name,
-                                  NJS_MAX_PATH);
+                           NJS_MAX_PATH);
         return NULL;
     }
 
     if (memchr(bytes.start, '\0', bytes.length) != 0) {
-        qjs_bytes_free(cx, &bytes);
+        JS_FreeCString(cx, cstr);
         JS_ThrowTypeError(cx, "\"%s\" must be a Buffer without null bytes",
                           prop_name);
         return NULL;
@@ -2932,7 +3118,7 @@ qjs_fs_path(JSContext *cx, char storage[NJS_MAX_PATH + 1], JSValue src,
     p = njs_cpymem(storage, bytes.start, bytes.length);
     *p++ = '\0';
 
-    qjs_bytes_free(cx, &bytes);
+    JS_FreeCString(cx, cstr);
 
     return storage;
 }

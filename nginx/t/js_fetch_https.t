@@ -66,6 +66,13 @@ http {
             js_fetch_verify_depth 0;
             js_fetch_trusted_certificate myca.crt;
         }
+
+        location /https.conf_command {
+            js_content test.https;
+
+            include conf_command.conf;
+            js_fetch_trusted_certificate myca.crt;
+        }
     }
 
     server {
@@ -77,6 +84,10 @@ http {
 
         location /loc {
             return 200 "You are at default.example.com.";
+        }
+
+        location /proto {
+            return 200 $ssl_protocol;
         }
     }
 
@@ -103,7 +114,8 @@ $t->write_file('test.js', <<EOF);
     }
 
     function https(r) {
-        var url = `https://\${r.args.domain}:$p1/loc`;
+        var loc = r.args.loc || 'loc';
+        var url = `https://\${r.args.domain}:$p1/\${loc}`;
         var opt = {};
 
         if (r.args.verify != null && r.args.verify == "false") {
@@ -168,6 +180,10 @@ foreach my $name ('intermediate', 'default.example.com', '1.example.com') {
 
 $t->write_file('certserial', '1000');
 $t->write_file('certindex', '');
+$t->write_file('conf_command.conf',
+	$t->has_feature('openssl:1.1.1') && !$t->has_module('BoringSSL|AWS-LC')
+	? 'js_fetch_conf_command MaxProtocol TLSv1.2;'
+	: '');
 
 system("openssl ca -batch -config $d/myca.conf "
 	. "-keyfile $d/myca.key -cert $d/myca.crt "
@@ -188,7 +204,7 @@ foreach my $name ('default.example.com', '1.example.com') {
 
 $t->try_run('no njs.fetch');
 
-$t->plan(7);
+$t->plan(10);
 
 $t->run_daemon(\&dns_daemon, port(8981), $t);
 $t->waitforfile($t->testdir . '/' . port(8981));
@@ -203,6 +219,23 @@ like(http_get('/https?domain=1.example.com&verify=false'),
 	qr/You are at 1.example.com.$/s, 'fetch tls extension');
 like(http_get('/https.myca?domain=default.example.com'),
 	qr/You are at default.example.com.$/s, 'fetch https trusted certificate');
+like(http_get('/https.myca?domain=default.example.com&loc=proto'),
+	qr/TLSv1\.2$/s, 'fetch https explicit protocols');
+
+SKIP: {
+skip 'no TLSv1.3 support', 1 unless $t->has_feature('openssl:1.1.1');
+
+like(http_get('/https?domain=default.example.com&verify=false&loc=proto'),
+	qr/TLSv1\.3$/s, 'fetch https default protocols');
+}
+
+SKIP: {
+skip 'no SSL_CONF_cmd support', 1 unless $t->has_feature('openssl:1.1.1')
+	&& !$t->has_module('BoringSSL|AWS-LC');
+
+like(http_get('/https.conf_command?domain=default.example.com&loc=proto'),
+	qr/TLSv1\.2$/s, 'fetch https conf_command');
+}
 like(http_get('/https.myca?domain=localhost'),
 	qr/connect failed/s, 'fetch https wrong CN certificate');
 like(http_get('/https?domain=default.example.com'),

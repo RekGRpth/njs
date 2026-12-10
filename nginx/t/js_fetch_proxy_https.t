@@ -58,6 +58,11 @@ http {
             js_content test.https_fetch;
         }
 
+        location /https_via_failover_proxy {
+            js_fetch_proxy http://failover:pass@failover.proxy.net:%%PORT_8082%%;
+            js_content test.https_fetch;
+        }
+
         location /https_via_broken_proxy {
             js_fetch_proxy http://user:pass@nonexistent.domain:%%PORT_8082%%;
             js_content test.https_fetch;
@@ -198,7 +203,7 @@ foreach my $name ('example.com') {
 		. $t->read_file('intermediate.crt'));
 }
 
-$t->try_run('no js_fetch_proxy')->plan(10);
+$t->try_run('no js_fetch_proxy')->plan(13);
 
 $t->run_daemon(\&https_proxy_daemon, $p2, 1);
 $t->run_daemon(\&https_proxy_daemon, $p4, 0);
@@ -229,8 +234,21 @@ like(http_get('/https_empty_variable_proxy?domain=example.com'), qr/ORIGIN/,
 
 like(http_get('/https_via_proxy?domain=nonexistent.dest.domain'),
 	qr/connect failed/, 'https through proxy nonexistent.dest.domain');
+like(http_get('/https_via_proxy?domain=close.after.connect'),
+	qr/connect failed/, 'https through proxy close after CONNECT 200');
+like(http_get('/https_via_proxy?domain=trailing.after.connect'),
+	qr/proxy CONNECT: unexpected data/,
+	'https through proxy trailing data after CONNECT 200');
 like(http_get('/https_via_broken_proxy?domain=example.com'),
 	qr/\"nonexistent.domain\" could not be res/, 'https through broken proxy');
+
+SKIP: {
+	skip '127.0.0.2 local address required', 1
+		unless defined IO::Socket::INET->new( LocalAddr => '127.0.0.2' );
+
+	like(http_get('/https_via_failover_proxy?domain=example.com'),
+		qr/ORIGIN$/, 'https through proxy address failover');
+}
 
 ###############################################################################
 
@@ -297,6 +315,11 @@ sub https_proxy_daemon {
 					next;
 				}
 
+				if ($s->{conn}->{$fd}{drop_on_request}) {
+					_cleanup($s, $sock, $origin);
+					next;
+				}
+
 				syswrite($origin, $buf);
 				next;
 			}
@@ -332,14 +355,34 @@ sub https_proxy_daemon {
 						}
 					}
 
+					my $is_failover =
+						$proxy_auth =~ /^Basic\s+ZmFpbG92ZXI6cGFzcw==$/i;
 					my $auth_ok = $auth
-						? $proxy_auth =~ /^Basic\s+dXNlcjpwYXNz$/i
+						? ($proxy_auth =~ /^Basic\s+dXNlcjpwYXNz$/i
+							|| $is_failover)
 						: $proxy_auth eq '';
 
 					if (uc($method) eq 'CONNECT' && $auth_ok) {
-						print $sock "HTTP/1.1 200 established" . CRLF . CRLF;
-
 						my ($host, $port) = split(/:/, $target);
+
+						if ($host eq 'close.after.connect') {
+							print $sock "HTTP/1.1 200 established" . CRLF . CRLF;
+							$s->{sel}->remove($sock);
+							delete $s->{pending}->{$fd};
+							close $sock;
+							next;
+						}
+
+						if ($host eq 'trailing.after.connect') {
+							print $sock "HTTP/1.1 200 established" . CRLF . CRLF
+								. "junk";
+							$s->{sel}->remove($sock);
+							delete $s->{pending}->{$fd};
+							close $sock;
+							next;
+						}
+
+						print $sock "HTTP/1.1 200 established" . CRLF . CRLF;
 
 						my $origin = IO::Socket::INET->new(
 							PeerAddr => "127.0.0.1:$port",
@@ -357,9 +400,16 @@ sub https_proxy_daemon {
 						$origin->autoflush(1);
 						$s->{sel}->add($origin);
 
+						my $drop = 0;
+						if ($is_failover && !$s->{failover_dropped}) {
+							$s->{failover_dropped} = 1;
+							$drop = 1;
+						}
+
 						$s->{conn}->{$fd} = {
-							client => $sock,
-							origin => $origin,
+							client          => $sock,
+							origin          => $origin,
+							drop_on_request => $drop,
 						};
 
 						$s->{o2c}->{ fileno($origin) } = $fd;
@@ -443,6 +493,13 @@ sub reply_handler {
 
 	if ($name eq 'example.com' || $name eq 'forward.proxy.net') {
 		if ($type == A) {
+			push @rdata, rd_addr($ttl, '127.0.0.1');
+		}
+
+	} elsif ($name eq 'failover.proxy.net') {
+		if ($type == A) {
+			push @rdata, rd_addr($ttl, '127.0.0.2');
+			push @rdata, rd_addr($ttl, '127.0.0.1');
 			push @rdata, rd_addr($ttl, '127.0.0.1');
 		}
 	}

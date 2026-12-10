@@ -2701,7 +2701,7 @@ njs_string_match_multiple(njs_vm_t *vm, njs_value_t *args,
     njs_regexp_pattern_t *pattern, njs_value_t *retval)
 {
     size_t             c0, c1;
-    int32_t            size, length;
+    int32_t            size;
     njs_int_t          ret;
     njs_utf8_t         utf8;
     njs_array_t        *array;
@@ -2736,7 +2736,8 @@ njs_string_match_multiple(njs_vm_t *vm, njs_value_t *args,
         end = p + string.size;
 
         do {
-            ret = njs_regexp_match(vm, &pattern->regex[type], p, 0, string.size,
+            ret = njs_regexp_match(vm, &pattern->regex[type], string.start,
+                                   p - string.start, string.size,
                                    vm->single_match_data);
             if (ret < 0) {
                 if (njs_fast_path(ret == NJS_DECLINED)) {
@@ -2755,32 +2756,25 @@ njs_string_match_multiple(njs_vm_t *vm, njs_value_t *args,
 
             c0 = njs_regex_capture(vm->single_match_data, 0);
             c1 = njs_regex_capture(vm->single_match_data, 1);
-            start = p + c0;
+            start = string.start + c0;
+            size = c1 - c0;
 
-            if (c1 == 0) {
+            if (size == 0) {
                 if (start < end) {
                     p = (utf8 == NJS_STRING_UTF8) ? njs_utf8_next(start, end)
                                                   : start + 1;
-                    string.size = end - p;
 
                 } else {
                     /* To exit the loop. */
-                    p++;
+                    p = end + 1;
                 }
 
-                size = 0;
-                length = 0;
-
             } else {
-                p += c1;
-                string.size -= c1;
-
-                size = c1 - c0;
-                length = njs_string_calc_length(utf8, start, size);
+                p = string.start + c1;
             }
 
-            ret = njs_string_new(vm, &array->start[array->length],
-                                 start, size, length);
+            ret = njs_string_create(vm, &array->start[array->length],
+                                    start, size);
             if (njs_slow_path(ret != NJS_OK)) {
                 return ret;
             }

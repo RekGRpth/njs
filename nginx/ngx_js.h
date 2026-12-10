@@ -172,6 +172,15 @@ typedef struct {
 
 
 #if (NGX_SSL)
+
+#ifndef NGX_SSL_DEFAULT_PROTOCOLS
+#if (defined SSL_OP_NO_TLSv1_2 || defined SSL_OP_NO_TLSv1_3)
+#define NGX_SSL_DEFAULT_PROTOCOLS  (NGX_SSL_TLSv1_2|NGX_SSL_TLSv1_3)
+#else
+#define NGX_SSL_DEFAULT_PROTOCOLS  (NGX_SSL_TLSv1|NGX_SSL_TLSv1_1)
+#endif
+#endif
+
 #define NGX_JS_COMMON_LOC_CONF                                                \
     _NGX_JS_COMMON_LOC_CONF;                                                  \
                                                                               \
@@ -180,7 +189,8 @@ typedef struct {
     ngx_uint_t             ssl_protocols;                                     \
     ngx_flag_t             ssl_verify;                                        \
     ngx_int_t              ssl_verify_depth;                                  \
-    ngx_str_t              ssl_trusted_certificate
+    ngx_str_t              ssl_trusted_certificate;                           \
+    ngx_array_t           *ssl_conf_commands
 
 #else
 #define NGX_JS_COMMON_LOC_CONF _NGX_JS_COMMON_LOC_CONF
@@ -496,6 +506,9 @@ char * ngx_js_merge_conf(ngx_conf_t *cf, void *parent, void *child,
    ngx_int_t (*init_vm)(ngx_conf_t *cf, ngx_js_loc_conf_t *conf));
 char *ngx_js_shared_dict_zone(ngx_conf_t *cf, ngx_command_t *cmd, void *conf,
     void *tag);
+#if (NGX_SSL)
+char *ngx_js_ssl_conf_command_check(ngx_conf_t *cf, void *post, void *data);
+#endif
 
 void *ngx_js_core_create_conf(ngx_cycle_t *cycle);
 char *ngx_js_core_load_native_module(ngx_conf_t *cf, ngx_command_t *cmd,

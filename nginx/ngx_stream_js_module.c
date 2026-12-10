@@ -263,6 +263,9 @@ static ngx_conf_bitmask_t  ngx_stream_js_ssl_protocols[] = {
     { ngx_null_string, 0 }
 };
 
+static ngx_conf_post_t  ngx_stream_js_ssl_conf_command_post =
+    { ngx_js_ssl_conf_command_check };
+
 #endif
 
 static ngx_command_t  ngx_stream_js_commands[] = {
@@ -436,6 +439,13 @@ static ngx_command_t  ngx_stream_js_commands[] = {
       NGX_STREAM_SRV_CONF_OFFSET,
       offsetof(ngx_stream_js_srv_conf_t, ssl_trusted_certificate),
       NULL },
+
+    { ngx_string("js_fetch_conf_command"),
+      NGX_STREAM_MAIN_CONF|NGX_STREAM_SRV_CONF|NGX_CONF_TAKE2,
+      ngx_conf_set_keyval_slot,
+      NGX_STREAM_SRV_CONF_OFFSET,
+      offsetof(ngx_stream_js_srv_conf_t, ssl_conf_commands),
+      &ngx_stream_js_ssl_conf_command_post },
 
 #endif
 
@@ -1470,8 +1480,6 @@ ngx_stream_js_event(ngx_stream_session_t *s, njs_str_t *event)
         return NULL;
     }
 
-    ctx->events[events[i].id].data_type = events[i].data_type;
-
     for (n = 0; n < NGX_JS_EVENT_MAX; n++) {
         type = ctx->events[n].data_type;
         if (type != NGX_JS_UNSET && type != events[i].data_type) {
@@ -1480,6 +1488,8 @@ ngx_stream_js_event(ngx_stream_session_t *s, njs_str_t *event)
             return NULL;
         }
     }
+
+    ctx->events[events[i].id].data_type = events[i].data_type;
 
     return &ctx->events[events[i].id];
 }
@@ -2280,8 +2290,6 @@ ngx_stream_qjs_event(ngx_stream_session_t *s, JSContext *cx, JSValue name)
 
     JS_FreeCString(cx, (char *) event.data);
 
-    ctx->events[events[i].id].data_type = events[i].data_type;
-
     for (n = 0; n < NGX_JS_EVENT_MAX; n++) {
         type = ctx->events[n].data_type;
         if (type != NGX_JS_UNSET && type != events[i].data_type) {
@@ -2332,6 +2340,7 @@ ngx_stream_qjs_ext_on(JSContext *cx, JSValueConst this_val, int argc,
     }
 
     ngx_qjs_arg(ctx->events[e->id].function) = argv[1];
+    ctx->events[e->id].data_type = e->data_type;
 
     JS_FreeValue(cx, ses->callbacks[e->id]);
     ses->callbacks[e->id] = JS_DupValue(cx, argv[1]);
@@ -2346,13 +2355,16 @@ ngx_stream_qjs_ext_off(JSContext *cx, JSValueConst this_val, int argc,
 {
     ngx_stream_js_ctx_t           *ctx;
     ngx_stream_session_t          *s;
+    ngx_stream_qjs_session_t      *ses;
     const ngx_stream_qjs_event_t  *e;
 
-    s = ngx_stream_qjs_session(cx, this_val);
-    if (s == NULL) {
+    ses = (ngx_stream_qjs_session_t *) ngx_qjs_opaque_get(cx, this_val,
+                                               NGX_QJS_CLASS_ID_STREAM_SESSION);
+    if (ses == NULL) {
         return JS_EXCEPTION;
     }
 
+    s = ses->opaque.external;
     ctx = ngx_stream_get_module_ctx(s, ngx_stream_js_module);
 
     e = ngx_stream_qjs_event(s, cx, argv[0]);
@@ -2363,6 +2375,9 @@ ngx_stream_qjs_ext_off(JSContext *cx, JSValueConst this_val, int argc,
     if (ngx_stream_qjs_session(cx, this_val) == NULL) {
         return JS_EXCEPTION;
     }
+
+    JS_FreeValue(cx, ses->callbacks[e->id]);
+    ses->callbacks[e->id] = JS_UNDEFINED;
 
     ngx_qjs_arg(ctx->events[e->id].function) = JS_NULL;
     ctx->events[e->id].data_type = NGX_JS_UNSET;
@@ -2943,14 +2958,13 @@ ngx_stream_qjs_run_event(ngx_stream_session_t *s, ngx_stream_js_ctx_t *ctx,
     JS_FreeValue(cx, argv[0]);
     JS_FreeValue(cx, argv[1]);
 
-    if (rc == NGX_ERROR) {
+    return rc;
+
 error:
-        ngx_qjs_log_exception(ctx->engine, c->log, "exception");
 
-        return NGX_ERROR;
-    }
+    ngx_qjs_log_exception(ctx->engine, c->log, "exception");
 
-    return NGX_OK;
+    return NGX_ERROR;
 }
 
 

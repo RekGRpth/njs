@@ -249,7 +249,7 @@ ngx_js_http_close_peer(ngx_js_http_t *http)
     ngx_log_debug0(NGX_LOG_DEBUG_EVENT, http->log, 0,
                    "js http close peer");
 
-    if (http->keepalive) {
+    if (http->keepalive && http->reusable) {
         if (ngx_js_http_free_keepalive_connection(http) != NGX_OK) {
             ngx_js_http_close_connection(http->peer.connection);
         }
@@ -317,14 +317,16 @@ ngx_js_http_connect(ngx_js_http_t *http)
 
 #if (NGX_SSL)
     if (ngx_js_http_proxy(http) && http->ssl != NULL && c->ssl == NULL) {
-        http->proxy.pending = ngx_js_chain_to_buf(http->pool, &http->chain);
         if (http->proxy.pending == NULL) {
-            ngx_js_http_error(http, "memory error");
-            return;
-        }
+            http->proxy.pending = ngx_js_chain_to_buf(http->pool, &http->chain);
+            if (http->proxy.pending == NULL) {
+                ngx_js_http_error(http, "memory error");
+                return;
+            }
 
-        njs_chb_destroy(&http->chain);
-        ngx_js_http_build_connect_request(http);
+            njs_chb_destroy(&http->chain);
+            ngx_js_http_build_connect_request(http);
+        }
 
         http->proxy.state = HTTP_STATE_PROXY_CONNECT_PENDING;
         http->process = ngx_js_http_process_connect_response;
@@ -332,6 +334,11 @@ ngx_js_http_connect(ngx_js_http_t *http)
     } else {
         if (ngx_js_http_proxy(http) && http->ssl != NULL && c->ssl != NULL) {
             http->proxy.state = HTTP_STATE_PROXY_TUNNEL_READY;
+
+            if (http->proxy.pending != NULL) {
+                http->proxy.pending->pos = http->proxy.pending->start;
+                http->send_buf = http->proxy.pending;
+            }
         }
 
         http->process = ngx_js_http_process_status_line;
@@ -445,8 +452,8 @@ ngx_js_http_ssl_handshake(ngx_js_http_t *http)
             ngx_log_debug0(NGX_LOG_DEBUG_EVENT, http->log, 0,
                            "js http send origin request");
 
-            http->buffer = http->proxy.pending;
-            http->proxy.pending = NULL;
+            http->proxy.pending->pos = http->proxy.pending->start;
+            http->send_buf = http->proxy.pending;
             http->proxy.state = HTTP_STATE_ORIGIN_REQUEST_SENT;
         }
 
@@ -594,6 +601,12 @@ ngx_js_http_process_connect_response(ngx_js_http_t *http)
         return NGX_ERROR;
     }
 
+    if (b->pos != b->last) {
+        ngx_js_http_error(http, "proxy CONNECT: unexpected data");
+        return NGX_ERROR;
+    }
+
+    http->buffer = NULL;
     http->proxy.state = HTTP_STATE_PROXY_TUNNEL_READY;
     http->response_started = 0;
 
@@ -608,7 +621,7 @@ ngx_js_http_process_connect_response(ngx_js_http_t *http)
                    "js http init SSL through proxy tunnel");
 
     ngx_js_http_ssl_init_connection(http);
-    return NGX_OK;
+    return NGX_DONE;
 }
 
 #endif
@@ -635,6 +648,8 @@ ngx_js_http_next(ngx_js_http_t *http)
     }
 
     http->buffer = NULL;
+    http->send_buf = NULL;
+    ngx_memzero(&http->http_parse, sizeof(http->http_parse));
 
     ngx_js_http_connect(http);
 }
@@ -667,7 +682,7 @@ ngx_js_http_write_handler(ngx_event_t *wev)
     }
 #endif
 
-    b = http->buffer;
+    b = http->send_buf;
 
     if (b == NULL) {
         b = ngx_js_chain_to_buf(http->pool, &http->chain);
@@ -676,7 +691,7 @@ ngx_js_http_write_handler(ngx_event_t *wev)
             return;
         }
 
-        http->buffer = b;
+        http->send_buf = b;
     }
 
     size = b->last - b->pos;
@@ -694,7 +709,7 @@ ngx_js_http_write_handler(ngx_event_t *wev)
         if (n == size) {
             wev->handler = ngx_js_http_dummy_handler;
 
-            http->buffer = NULL;
+            http->send_buf = NULL;
 
             if (wev->timer_set) {
                 ngx_del_timer(wev);
@@ -1044,8 +1059,8 @@ ngx_js_http_process_body(ngx_js_http_t *http)
     b = http->buffer;
 
     if (http->body == NGX_JS_HTTP_BODY_NONE) {
-        if (b->pos != b->last) {
-            http->keepalive = 0;
+        if (b->pos == b->last && http->send_buf == NULL) {
+            http->reusable = 1;
         }
 
         http->ready_handler(http);
@@ -1075,8 +1090,8 @@ ngx_js_http_process_body(ngx_js_http_t *http)
         if (rc == NGX_OK) {
             b->pos = http->http_chunk_parse.pos;
 
-            if (b->pos != b->last) {
-                http->keepalive = 0;
+            if (b->pos == b->last && http->send_buf == NULL) {
+                http->reusable = 1;
             }
 
             http->ready_handler(http);
@@ -1124,8 +1139,8 @@ ngx_js_http_process_body(ngx_js_http_t *http)
             rc = (need > chsize) ? NGX_AGAIN : NGX_DONE;
 
             if (rc == NGX_DONE) {
-                if (b->pos != b->last) {
-                    http->keepalive = 0;
+                if (b->pos == b->last && http->send_buf == NULL) {
+                    http->reusable = 1;
                 }
 
                 http->ready_handler(http);

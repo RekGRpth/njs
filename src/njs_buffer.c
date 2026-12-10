@@ -165,7 +165,8 @@ njs_buffer_set(njs_vm_t *vm, njs_value_t *value, const u_char *start,
     buffer->object.extensible = 1;
     buffer->object.error_data = 0;
     buffer->object.fast_array = 0;
-    buffer->u.data = (void *) start;
+    buffer->u.data = (start != NULL || size != 0) ? (void *) start
+                                                  : (void *) "";
     buffer->size = size;
 
     proto = njs_vm_proto(vm, NJS_OBJ_TYPE_BUFFER);
@@ -285,9 +286,11 @@ njs_buffer_from(njs_vm_t *vm, njs_value_t *args, njs_uint_t nargs,
     njs_index_t unused, njs_value_t *retval)
 {
     njs_int_t                    ret;
+    njs_bool_t                   value_of;
     njs_value_t                  *value;
     const njs_buffer_encoding_t  *encoding;
 
+    value_of = 0;
     value = njs_arg(args, nargs, 1);
 
 next:
@@ -310,17 +313,21 @@ next:
 
     default:
         if (njs_is_object(value)) {
-            ret = njs_value_of(vm, value, retval);
-            if (njs_slow_path(ret == NJS_ERROR)) {
-                return ret;
-            }
+            if (!value_of) {
+                value_of = 1;
 
-            if (ret == NJS_OK && !njs_is_null(retval)
-                && !(njs_is_object(retval)
-                     && njs_object(retval) == njs_object(value)))
-            {
-                njs_value_assign(value, retval);
-                goto next;
+                ret = njs_value_of(vm, value, retval);
+                if (njs_slow_path(ret == NJS_ERROR)) {
+                    return ret;
+                }
+
+                if (ret == NJS_OK && !njs_is_null(retval)
+                    && !(njs_is_object(retval)
+                         && njs_object(retval) == njs_object(value)))
+                {
+                    njs_value_assign(value, retval);
+                    goto next;
+                }
             }
 
             ret = njs_buffer_from_object(vm, value, retval);
@@ -351,8 +358,6 @@ njs_buffer_from_object(njs_vm_t *vm, njs_value_t *value, njs_value_t *retval)
 
     static const njs_str_t  str_buffer = njs_str("Buffer");
 
-next:
-
     ret = njs_value_property(vm, value, NJS_ATOM_STRING_length, &length);
     if (njs_slow_path(ret == NJS_ERROR)) {
         return ret;
@@ -380,13 +385,17 @@ next:
             return ret;
         }
 
-        if (njs_is_object(&val)) {
-            njs_value_assign(&data, &val);
-            value = &data;
-            goto next;
+        if (!njs_is_object(&val)) {
+            return NJS_DECLINED;
         }
 
-        return NJS_DECLINED;
+        njs_value_assign(&data, &val);
+        value = &data;
+
+        ret = njs_value_property(vm, value, NJS_ATOM_STRING_length, &length);
+        if (njs_slow_path(ret != NJS_OK)) {
+            return ret;
+        }
     }
 
     ret = njs_value_to_length(vm, &length, &len);

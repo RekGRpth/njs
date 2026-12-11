@@ -6,6 +6,7 @@
 
 
 #include <njs.h>
+#include <limits.h>
 #include <njs_assert.h>
 #include <njs_string.h>
 #include "njs_openssl.h"
@@ -114,7 +115,7 @@ static njs_int_t njs_cipher_aes_ctr(njs_vm_t *vm, njs_str_t *data,
 static njs_int_t njs_cipher_aes_cbc(njs_vm_t *vm, njs_str_t *data,
     njs_webcrypto_key_t *key, njs_value_t *options, njs_bool_t encrypt,
     njs_value_t *retval);
-#if defined(EVP_CIPHER_CTX_FLAG_WRAP_ALLOW)
+#if (NJS_OPENSSL_HAS_AES_KW)
 static njs_int_t njs_cipher_aes_kw(njs_vm_t *vm, njs_str_t *data,
     njs_webcrypto_key_t *key, njs_bool_t encrypt, njs_value_t *retval);
 #endif
@@ -289,7 +290,7 @@ static njs_webcrypto_entry_t njs_webcrypto_alg[] = {
                               1)
     },
 
-#if defined(EVP_CIPHER_CTX_FLAG_WRAP_ALLOW)
+#if (NJS_OPENSSL_HAS_AES_KW)
     {
       njs_str("AES-KW"),
       njs_webcrypto_algorithm(NJS_ALGORITHM_AES_KW,
@@ -1549,7 +1550,7 @@ fail:
 }
 
 
-#if defined(EVP_CIPHER_CTX_FLAG_WRAP_ALLOW)
+#if (NJS_OPENSSL_HAS_AES_KW)
 static njs_int_t
 njs_cipher_aes_kw(njs_vm_t *vm, njs_str_t *data, njs_webcrypto_key_t *key,
     njs_bool_t encrypt, njs_value_t *retval)
@@ -5247,7 +5248,7 @@ njs_webcrypto_cipher_core(njs_vm_t *vm, njs_str_t *data,
     case NJS_ALGORITHM_AES_CBC:
         return njs_cipher_aes_cbc(vm, data, key, options, encrypt, retval);
 
-#if defined(EVP_CIPHER_CTX_FLAG_WRAP_ALLOW)
+#if (NJS_OPENSSL_HAS_AES_KW)
     case NJS_ALGORITHM_AES_KW:
         return njs_cipher_aes_kw(vm, data, key, encrypt, retval);
 #endif
@@ -5479,7 +5480,7 @@ njs_key_ext_algorithm(njs_vm_t *vm, njs_object_prop_t *prop, uint32_t unused,
         return NJS_DECLINED;
     }
 
-    name = &njs_webcrypto_alg[key->alg->type].name;
+    name = njs_algorithm_string(key->alg);
     ret = njs_vm_value_string_create(vm, njs_value_arg(&alg), name->start,
                                      name->length);
     if (njs_slow_path(ret != NJS_OK)) {

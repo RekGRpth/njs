@@ -587,6 +587,13 @@ njs_value_is_data_view(const njs_value_t *value)
 
 
 njs_int_t
+njs_value_is_array_buffer(const njs_value_t *value)
+{
+    return njs_is_array_buffer(value);
+}
+
+
+njs_int_t
 njs_value_is_promise(const njs_value_t *value)
 {
     return njs_is_promise(value);
@@ -624,6 +631,11 @@ njs_property_query(njs_vm_t *vm, njs_property_query_t *pq, njs_value_t *value,
     case NJS_BOOLEAN:
     case NJS_NUMBER:
     case NJS_SYMBOL:
+        if (pq->own) {
+            /* These primitive values have no own properties. */
+            return NJS_DECLINED;
+        }
+
         index = njs_primitive_prototype_index(value->type);
         obj = njs_vm_proto(vm, index);
         break;
